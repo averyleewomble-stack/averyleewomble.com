@@ -150,7 +150,7 @@ body { background: var(--bg); color: var(--text); }
     <section class="card" aria-label="Current window">
       <div class="hero-stats">
         <div class="stat"><div class="lbl">Price to beat</div><div class="v num" id="ptb">—</div><div class="s" id="ptbNote">Window opening price</div></div>
-        <div class="stat"><div class="lbl">Spot now</div><div class="v num" id="spot">—</div><div class="s">Coinbase, BRTI proxy</div></div>
+        <div class="stat"><div class="lbl">Spot now</div><div class="v num" id="spot">—</div><div class="s" id="spotNote">Exchange blend, BRTI stand-in</div></div>
         <div class="stat"><div class="lbl">Gap</div><div class="v num" id="gap">—</div><div class="s num" id="gapPct">—</div></div>
         <div class="stat"><div class="lbl">Time left</div><div class="v num" id="clock">—:—</div><div class="s num" id="windowTxt">—</div><div class="progress"><i id="prog"></i></div></div>
       </div>
@@ -183,7 +183,7 @@ body { background: var(--bg); color: var(--text); }
   </div>
 
   <div class="fineprint">
-    <p><b>Where the numbers come from.</b> Kalshi and Polymarket US prices and prices to beat come from their public market data; Kalshi's passes through a small relay because Kalshi doesn't let web pages read it directly. Past results come from Polymarket US. The spot price, candles and trades come from Coinbase. Both apps settle on BRTI, which isn't public, so the Coinbase price is a close stand-in, not the settlement price.</p>
+    <p><b>Where the numbers come from.</b> Kalshi and Polymarket US prices and prices to beat come from their public market data; Kalshi's passes through a small relay because Kalshi doesn't let web pages read it directly. Past results come from Polymarket US. Both apps settle on CF Benchmarks' BRTI, a licensed index built from several exchanges' order books. The spot price here blends the bid/ask midpoints on three of those exchanges (Coinbase, Kraken and Gemini), so it tracks BRTI closely but isn't the settlement price. Candles and trades come from Coinbase.</p>
     <p><b>The model</b> is a simple volatility estimate: it asks how likely the price is to finish above the price to beat, given the current gap, the time left and how much the price has been moving. It is not a forecast and not advice.</p>
     <p>Not affiliated with Kalshi, Polymarket or Coinbase. Nothing here is financial advice.</p>
   </div>
@@ -199,10 +199,10 @@ body { background: var(--bg); color: var(--text); }
   const KALSHI_PROXY = 'https://tickline-kalshi.averyleewomble.workers.dev';
 
   const COINS = {
-    btc: { poly: 'btc', cb: 'BTC-USD', big: 25000, kalshi: 'kxbtc15m' },
-    eth: { poly: 'eth', cb: 'ETH-USD', big: 15000, kalshi: 'kxeth15m' },
-    sol: { poly: 'sol', cb: 'SOL-USD', big: 5000, kalshi: 'kxsol15m' },
-    xrp: { poly: 'xrp', cb: 'XRP-USD', big: 5000, kalshi: 'kxxrp15m' },
+    btc: { poly: 'btc', cb: 'BTC-USD', kr: 'XBTUSD', ge: 'btcusd', big: 25000, kalshi: 'kxbtc15m' },
+    eth: { poly: 'eth', cb: 'ETH-USD', kr: 'ETHUSD', ge: 'ethusd', big: 15000, kalshi: 'kxeth15m' },
+    sol: { poly: 'sol', cb: 'SOL-USD', kr: 'SOLUSD', ge: 'solusd', big: 5000, kalshi: 'kxsol15m' },
+    xrp: { poly: 'xrp', cb: 'XRP-USD', kr: 'XRPUSD', ge: 'xrpusd', big: 5000, kalshi: 'kxxrp15m' },
   };
   const POLY = 'https://gateway.polymarket.us/v1', CB = 'https://api.exchange.coinbase.com', WIN = 900;
   const POLL_MS = RELAY ? 1000 : 2000;
@@ -329,18 +329,37 @@ body { background: var(--bg); color: var(--text); }
       buyShare: buy + sell ? buy / (buy + sell) : null, bigTrades: bigs.sort((a, b) => b.time.localeCompare(a.time)).slice(0, 8), bigThreshold: big };
   }
 
+  // Spot price: the mid (halfway between best bid and best ask) on several of the exchanges that
+  // CF Benchmarks' BRTI is built from, blended. An exchange more than 0.3% from the median is left out,
+  // so one stale or glitching feed can't drag the number around.
+  async function spotBlend(cfg) {
+    const mid = (bid, ask) => { bid = +bid; ask = +ask; return bid > 0 && ask > 0 ? (bid + ask) / 2 : null; };
+    const feeds = [
+      ['Coinbase', () => getJSON(`${CB}/products/${cfg.cb}/ticker`).then((d) => mid(d.bid, d.ask))],
+      ['Kraken', () => getJSON(`https://api.kraken.com/0/public/Ticker?pair=${cfg.kr}`).then((d) => { const v = Object.values(d.result || {})[0]; return v ? mid(v.b[0], v.a[0]) : null; })],
+      ['Gemini', () => getJSON(`https://api.gemini.com/v1/pubticker/${cfg.ge}`).then((d) => mid(d.bid, d.ask))],
+    ];
+    const got = await Promise.all(feeds.map(([name, fn]) => cached('mid:' + name + cfg.cb, 900, fn).then((v) => [name, v]).catch(() => [name, null])));
+    const ok = got.filter(([, v]) => v);
+    if (!ok.length) return null;
+    const sorted = ok.map(([, v]) => v).sort((a, b) => a - b), n = sorted.length;
+    const median = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+    const keep = ok.filter(([, v]) => Math.abs(v / median - 1) < 0.003);
+    return { price: keep.reduce((s, [, v]) => s + v, 0) / keep.length, sources: keep.map(([name]) => name) };
+  }
+
   async function browserBoard(coin) {
     const cfg = COINS[coin], now = Date.now() / 1000, start = Math.floor(now / WIN) * WIN, end = start + WIN;
-    const [kalshi, poly, ticker, candles, trades, results] = await Promise.all([
+    const [kalshi, poly, spot, candles, trades, results] = await Promise.all([
       kalshiVenue(cfg),
       polyVenue(cfg, start).catch(() => ({ available: false })),
-      cached('tk:' + cfg.cb, 900, () => getJSON(`${CB}/products/${cfg.cb}/ticker`)).catch(() => null),
+      spotBlend(cfg).catch(() => null),
       cached('cd:' + cfg.cb, 15000, () => getJSON(`${CB}/products/${cfg.cb}/candles?granularity=60`).then((d) => d.sort((a, b) => a[0] - b[0]))).catch(() => null),
       cached('tr:' + cfg.cb, 3000, () => getJSON(`${CB}/products/${cfg.cb}/trades?limit=200`)).catch(() => null),
       cached('res:' + coin + start, 20000, () => polyResults(cfg, start)).catch(() => []),
     ]);
-    if (!ticker && !poly.available && !kalshi.available) throw new Error('no data');
-    const price = ticker ? +ticker.price : null;
+    if (!spot && !poly.available && !kalshi.available) throw new Error('no data');
+    const price = spot ? spot.price : null;
     const ptb = (kalshi.available && kalshi.priceToBeat) || (poly.available && poly.priceToBeat) || null;
     const both = kalshi.available && poly.available;
     const cheaper = {};
@@ -354,7 +373,7 @@ body { background: var(--bg); color: var(--text); }
       window: { start: new Date(start * 1000).toISOString(), end: new Date(end * 1000).toISOString() },
       priceToBeat: ptb,
       ptbAgree: both && kalshi.priceToBeat && poly.priceToBeat ? Math.abs(kalshi.priceToBeat - poly.priceToBeat) < 0.01 : null,
-      spot: price ? { price } : null,
+      spot: spot,
       venues: { kalshi, poly },
       cheaper, marketUp: mids.length ? mids.reduce((s, x) => s + x, 0) / mids.length : null,
       model: volModel(candles, price, ptb, end - now),
@@ -425,6 +444,9 @@ body { background: var(--bg); color: var(--text); }
     $('ptb').textContent = money(p);
     $('ptbNote').textContent = d.ptbAgree === true ? 'Kalshi and Polymarket match' : d.ptbAgree === false ? 'Apps differ, showing Kalshi' : 'Window opening price';
     $('spot').textContent = money(s);
+    const src = d.spot && d.spot.sources;
+    $('spotNote').textContent = src ? (src.length > 1 ? 'Blend of ' + src.join(', ') : src[0] + ' only') : 'BRTI stand-in';
+    $('spotNote').title = 'Average of the bid/ask midpoints on exchanges that feed CF Benchmarks’ BRTI, the index both apps settle on';
     if (p && s) {
       const g = s - p;
       $('gap').textContent = (g >= 0 ? '+' : '−') + money(Math.abs(g), dec(p));
