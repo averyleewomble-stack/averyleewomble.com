@@ -54,6 +54,12 @@ dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;font-size:
 dt{color:var(--mute)}dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .src{font-size:13px;color:var(--mute);margin:0 0 10px}
 .note{font-size:13px;color:var(--mute);background:var(--field);border-radius:6px;padding:10px 12px;margin-top:12px}
+button[aria-pressed=true]{background:var(--brown);border-color:var(--brown);color:#fff}
+.plist{list-style:none;margin:6px 0 10px;padding:0;font-size:13px}
+.plist li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:6px}
+.plist b{font-weight:600;overflow-wrap:anywhere}.plist span{color:var(--mute);grid-column:1;overflow-wrap:anywhere}
+.plist button{grid-row:1/span 3;grid-column:2;min-height:32px;padding:2px 10px;align-self:start}
+.leaflet-container.picking{cursor:crosshair}
 code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
 .leaflet-container{font:13px Barlow,sans-serif}
 @media(max-width:760px){body{overflow:auto}.app{display:flex;flex-direction:column;height:auto}#map{height:58vh;order:-1}.panel{border-right:0;overflow:visible}}
@@ -72,6 +78,11 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
       <button id="btnPoly" type="button">Draw polygon</button>
       <button id="btnRect" type="button">Draw rectangle</button>
     </div>
+    <div class="row">
+      <button id="btnParcel" type="button" aria-pressed="false">Pick parcels</button>
+    </div>
+    <label class="check"><input id="showParcels" type="checkbox" checked> Show parcel lines (zoom in to see them)</label>
+    <ul id="parcelList" class="plist" hidden></ul>
     <label class="drop" id="drop">
       <input type="file" id="file" accept=".kmz,.kml,.geojson,.json">
       <span>Drop a KMZ, KML or GeoJSON here, or click to browse</span>
@@ -125,6 +136,7 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
       </label>
     </div>
     <label class="check"><input id="lbl" type="checkbox" checked> Label major contours in the DXF</label>
+    <label class="check"><input id="incParcels" type="checkbox" checked> Add parcel lines and adjoining owners to the export</label>
     <label>Point file spacing (ft), for building a TIN from points
       <input id="ptsp" type="number" min="1" step="1" value="10">
     </label>
@@ -146,7 +158,7 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
         <button id="dlScr" type="button">Civil 3D setup (.scr)</button>
       </div>
       <button id="dlZip" type="button" style="width:100%">Full package (.zip)</button>
-      <p class="hint">Open the DXF in Civil 3D, then drag the .scr file onto the drawing. It sets the coordinate system to the zone above and zooms to the site. The package holds both, plus a PNEZD point file, an Esri ASCII DEM grid and a README.</p>
+      <p class="hint">Open the DXF in Civil 3D, then drag the .scr file onto the drawing. It sets the coordinate system to the zone above and zooms to the site. The package holds both, plus a PNEZD point file, an Esri ASCII DEM grid, a parcel and adjoining owner list (CSV) and a README.</p>
     </div>
     <div class="note">
       DXF opens straight into AutoCAD or Civil 3D at true State Plane coordinates. Drag the setup script onto it to assign the coordinate system, then run <code>SAVEAS</code> to make it a DWG. Elevations are the USGS 3DEP 1&nbsp;m bare-earth DEM, which is built from lidar ground returns. Where no lidar exists, USGS fills the gap with coarser data, so check the source line after each run.
@@ -326,11 +338,62 @@ function simplify(pts, tol, closed) {
   return closed && r.length < 3 ? pts : r;
 }
 
+// Clip a polyline (or closed ring) to the rectangle [x1,y1,x2,y2]. Returns a list of open polylines.
+function clipToRect(pts, closed, [x1, y1, x2, y2]) {
+  const P = closed && pts.length > 2 ? [...pts, pts[0]] : pts, out = [];
+  let cur = null;
+  for (let i = 1; i < P.length; i++) {
+    const [ax, ay] = P[i - 1], [bx, by] = P[i], dx = bx - ax, dy = by - ay;
+    let t0 = 0, t1 = 1, ok = true;
+    for (const [p, q] of [[-dx, ax - x1], [dx, x2 - ax], [-dy, ay - y1], [dy, y2 - ay]]) {
+      if (p === 0) { if (q < 0) { ok = false; break; } continue; }
+      const r = q / p;
+      if (p < 0) { if (r > t1) { ok = false; break; } if (r > t0) t0 = r; }
+      else { if (r < t0) { ok = false; break; } if (r < t1) t1 = r; }
+    }
+    if (!ok) { cur = null; continue; }
+    const s = [ax + t0 * dx, ay + t0 * dy], e = [ax + t1 * dx, ay + t1 * dy];
+    if (cur && t0 === 0) cur.push(e); else { cur = [s, e]; out.push(cur); }
+    if (t1 < 1) cur = null;
+  }
+  // A closed ring fully inside may start mid-chain: join last piece onto the first
+  if (closed && out.length > 1) { const a = out[0], b = out[out.length - 1], [fx, fy] = a[0], [lx, ly] = b[b.length - 1]; if (fx === lx && fy === ly) { out.pop(); out[0] = [...b, ...a.slice(1)]; } }
+  return out.filter(l => l.length >= 2);
+}
+
+// A point inside a ring, good for a label: midpoint of the widest scanline span near the centroid row,
+// limited to the rectangle lim [x1,y1,x2,y2]. Returns null if the ring has no span inside lim.
+function interiorPoint(ring, lim) {
+  let cx = 0, cy = 0, a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) { const [xi, yi] = ring[i], [xj, yj] = ring[j], f = xj * yi - xi * yj; a += f; cx += (xi + xj) * f; cy += (yi + yj) * f; }
+  if (a) { cx /= 3 * a; cy /= 3 * a; } else { cx = ring[0][0]; cy = ring[0][1]; }
+  let ry1 = Infinity, ry2 = -Infinity; for (const [, y] of ring) { ry1 = Math.min(ry1, y); ry2 = Math.max(ry2, y); }
+  const ya = Math.max(ry1, lim[1]), yb = Math.min(ry2, lim[3]); if (ya >= yb) return null;
+  let best = null, bw = 0;
+  const ys = [Math.min(yb - 1e-6, Math.max(ya + 1e-6, cy)), ...[0.5, 0.3, 0.7, 0.15, 0.85].map(f => ya + (yb - ya) * f)];
+  for (let n = 0; n < ys.length; n++) {
+    const y = ys[n], xs = [];
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) { const [xi, yi] = ring[i], [xj, yj] = ring[j]; if ((yi > y) !== (yj > y)) xs.push(xi + (y - yi) * (xj - xi) / (yj - yi)); }
+    xs.sort((p, q) => p - q);
+    for (let k = 0; k + 1 < xs.length; k += 2) { const s = Math.max(xs[k], lim[0]), e = Math.min(xs[k + 1], lim[2]); if (e - s > bw) { bw = e - s; best = [(s + e) / 2, y]; } }
+    if (best && n === 0) break; // centroid row works: use it
+  }
+  return best;
+}
+
+const csvq = s => /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+// parcels: [{id, owner, legal, situs, mail, county, acres, subject}]
+function buildParcelCSV(parcels) {
+  const h = ['Subject', 'County', 'Property ID', 'Owner', 'Acres (GIS)', 'Situs address', 'Mailing address', 'Legal description'];
+  return [h, ...parcels.map(p => [p.subject ? 'Y' : '', p.county, p.id, p.owner, p.acres.toFixed(2), p.situs, p.mail, p.legal])].map(r => r.map(v => csvq(String(v ?? ''))).join(',')).join('\r\n') + '\r\n';
+}
+
 const f3 = v => (Math.round(v * 1000) / 1000).toFixed(3);
-const LAYERS = [['V-TOPO-MAJR', 30], ['V-TOPO-MINR', 8], ['V-TOPO-BNDY', 6], ['V-TOPO-TEXT', 7], ['V-TOPO-NOTE', 2]];
+const LAYERS = [['V-TOPO-MAJR', 30], ['V-TOPO-MINR', 8], ['V-TOPO-BNDY', 6], ['V-TOPO-TEXT', 7], ['V-TOPO-NOTE', 2], ['V-PROP-LINE', 1], ['V-PROP-TEXT', 7]];
 
 // AutoCAD R12 DXF — the most widely accepted flavour; 2D polylines carry contour elevation.
-function buildDXF({lines, rings, factor, label, noteLines, textH}) {
+// parcelLines: [[[x,y],...], ...] open polylines (already clipped); parcelLabels: [{x, y, text:[...]}]
+function buildDXF({lines, rings, factor, label, noteLines, textH, parcelLines = [], parcelLabels = []}) {
   const o = [], p = (c, v) => { o.push(c, v); };
   let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity, z1 = Infinity, z2 = -Infinity;
   const S = ([x, y]) => [x * factor, y * factor];
@@ -359,6 +422,11 @@ function buildDXF({lines, rings, factor, label, noteLines, textH}) {
   };
   const text = (layer, x, y, h, s, rot) => { p(0, 'TEXT'); p(8, layer); p(10, f3(x)); p(20, f3(y)); p(30, '0.0'); p(40, f3(h)); p(1, s); if (rot) p(50, f3(rot)); };
   for (const ring of rings) poly('V-TOPO-BNDY', ring, 0, true);
+  for (const pl of parcelLines) poly('V-PROP-LINE', pl, 0, false);
+  for (const lb of parcelLabels) {
+    const [x, y] = S([lb.x, lb.y]), h = textH * 0.9, n = lb.text.length;
+    lb.text.forEach((s, i) => { p(0, 'TEXT'); p(8, 'V-PROP-TEXT'); p(10, f3(x)); p(20, f3(y + (n / 2 - i - 0.5) * h * 1.6)); p(30, '0.0'); p(40, f3(h)); p(1, s); p(72, 1); p(11, f3(x)); p(21, f3(y + (n / 2 - i - 0.5) * h * 1.6)); p(31, '0.0'); });
+  }
   for (const l of lines) poly(l.major ? 'V-TOPO-MAJR' : 'V-TOPO-MINR', l.pts, l.z, l.closed);
   if (label) for (const l of lines) {
     if (!l.major || l.pts.length < 2) continue;
@@ -409,7 +477,7 @@ const usgsTopo = L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/servic
 const roads = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', {maxZoom: 21, maxNativeZoom: 19}).addTo(map);
 const shade = L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}', {maxZoom: 21, maxNativeZoom: 16, opacity: 0.45});
 const contourLayer = L.layerGroup().addTo(map);
-L.control.layers({'Imagery': imagery, 'USGS topo': usgsTopo}, {'Roads': roads, 'Hillshade': shade, 'Contours': contourLayer}).addTo(map);
+const layersCtl = L.control.layers({'Imagery': imagery, 'USGS topo': usgsTopo}, {'Roads': roads, 'Hillshade': shade, 'Contours': contourLayer}).addTo(map);
 L.control.scale({imperial: true, metric: false}).addTo(map);
 
 const bStyle = {color: '#ffb000', weight: 3, fillOpacity: 0.06};
@@ -433,21 +501,22 @@ function updateInfo() {
   $('bInfo').textContent = `${rings.length} polygon${rings.length > 1 ? 's' : ''}, ${ac.toLocaleString(undefined, {maximumFractionDigits: 2})} ac. Drag the vertices to adjust.`;
   $('zoneHint').textContent = sug === $('zone').value ? 'Vertical datum NAVD88, feet. Zone matches the site latitude; confirm by county.' : `This site's latitude suggests ${ZONES[sug].code}. Confirm by county before you run. Vertical datum NAVD88, feet.`;
 }
-function setBoundary(rs, fit = true) {
+function setBoundary(rs, fit = true, fromParcels = false) {
   if (boundary) map.removeLayer(boundary);
+  if (!fromParcels && selParcels.length) { selParcels = []; renderParcels(); }
   contourLayer.clearLayers(); result = null; $('results').hidden = true;
   boundary = L.polygon(rs.map(r => r.map(([x, y]) => [y, x])), bStyle).addTo(map);
   if (boundary.editing) { boundary.editing.enable(); boundary.on('edit', () => { contourLayer.clearLayers(); updateInfo(); }); }
   if (fit) map.fitBounds(boundary.getBounds(), {padding: [40, 40]});
   updateInfo();
 }
-$('zone').addEventListener('change', updateInfo);
-$('btnClear').onclick = () => { if (boundary) map.removeLayer(boundary); boundary = null; contourLayer.clearLayers(); $('results').hidden = true; updateInfo(); say(''); prog(0); };
+$('zone').addEventListener('change', () => { updateInfo(); renderParcels(); });
+$('btnClear').onclick = () => { if (boundary) map.removeLayer(boundary); boundary = null; selParcels = []; renderParcels(); setPicking(false); contourLayer.clearLayers(); $('results').hidden = true; updateInfo(); say(''); prog(0); };
 
 const polyDraw = new L.Draw.Polygon(map, {allowIntersection: false, showArea: false, shapeOptions: bStyle});
 const rectDraw = new L.Draw.Rectangle(map, {showArea: false, shapeOptions: bStyle});
-$('btnPoly').onclick = () => { rectDraw.disable(); polyDraw.enable(); say('Click to place vertices. Click the first point to close.'); };
-$('btnRect').onclick = () => { polyDraw.disable(); rectDraw.enable(); say('Click and drag to draw the rectangle.'); };
+$('btnPoly').onclick = () => { setPicking(false); rectDraw.disable(); polyDraw.enable(); say('Click to place vertices. Click the first point to close.'); };
+$('btnRect').onclick = () => { setPicking(false); polyDraw.disable(); rectDraw.enable(); say('Click and drag to draw the rectangle.'); };
 map.on(L.Draw.Event.CREATED, e => { const ll = e.layer.getLatLngs()[0]; setBoundary([ll.map(p => [p.lng, p.lat])], false); say(''); });
 
 // ---------- Files ----------
@@ -514,6 +583,89 @@ $('searchForm').addEventListener('submit', async e => {
 });
 let pin = null;
 
+// ---------- Parcels (TxGIO StratMap statewide land parcels, from county appraisal districts) ----------
+const PARCEL_SVC = 'https://feature.geographic.texas.gov/arcgis/rest/services/Parcels/stratmap_land_parcels_48_most_recent/MapServer';
+const PARCEL_STYLE = JSON.stringify([{id: 0, source: {type: 'mapLayer', mapLayerId: 0}, drawingInfo: {renderer: {type: 'simple', symbol: {type: 'esriSFS', style: 'esriSFSNull', outline: {type: 'esriSLS', style: 'esriSLSSolid', color: [255, 255, 255, 230], width: 1.1}}}}}]);
+const ParcelTiles = L.TileLayer.extend({
+  getTileUrl(c) {
+    const ts = this.getTileSize(), nw = map.unproject(c.scaleBy(ts), c.z), se = map.unproject(c.add([1, 1]).scaleBy(ts), c.z);
+    const a = L.CRS.EPSG3857.project(nw), b = L.CRS.EPSG3857.project(se);
+    return PARCEL_SVC + '/export?' + new URLSearchParams({bbox: [a.x, b.y, b.x, a.y].join(','), bboxSR: 3857, imageSR: 3857, size: ts.x + ',' + ts.y, format: 'png32', transparent: 'true', dynamicLayers: PARCEL_STYLE, f: 'image'});
+  }
+});
+const parcelTiles = new ParcelTiles('', {minZoom: 14, maxZoom: 21, tileSize: 512, zIndex: 5, attribution: 'Parcels &copy; TxGIO / county appraisal districts'});
+layersCtl.addOverlay(parcelTiles, 'Parcels');
+if ($('showParcels').checked) parcelTiles.addTo(map);
+$('showParcels').addEventListener('change', e => { if (e.target.checked) parcelTiles.addTo(map); else map.removeLayer(parcelTiles); });
+map.on('overlayadd overlayremove', e => { if (e.layer === parcelTiles) $('showParcels').checked = e.type === 'overlayadd'; });
+
+const clean = v => (v == null || v === 'Null' || v === 'null' ? '' : String(v).trim());
+// Identify returns attributes keyed by field alias (upper case); fall back to field names.
+const attr = (a, k) => clean(a[k.toUpperCase()] ?? a[k]);
+function toParcel(res) {
+  const a = res.attributes || {}, g = res.geometry || {};
+  const rings = (g.rings || []).map(r => { r = r.map(q => [q[0], q[1]]); const f = r[0], l = r[r.length - 1]; if (r.length > 1 && f[0] === l[0] && f[1] === l[1]) r.pop(); return r; }).filter(r => r.length >= 3);
+  return {key: attr(a, 'fips') + ':' + attr(a, 'prop_id') + ':' + attr(a, 'objectid'), id: attr(a, 'prop_id'), owner: attr(a, 'owner_name'), legal: attr(a, 'legal_desc'),
+    situs: attr(a, 'situs_addr'), mail: attr(a, 'mail_addr'), county: attr(a, 'county'), rings};
+}
+// Outer rings only (ArcGIS rings: clockwise = outer). Holes are dropped so a parcel reads as one closed shape.
+const outerRings = rs => { const o = rs.filter(r => { let s = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) s += (r[i][0] - r[j][0]) * (r[i][1] + r[j][1]); return s > 0; }); return o.length ? o : rs; };
+
+// Identify within a lon/lat envelope. mapExtent and imageDisplay are sized to a ~1:2,000 view so the
+// service's scale limit (visible below 1:500,000) never hides results.
+async function identifyParcels(geomType, geom, ext) {
+  const [x1, y1, x2, y2] = ext, wm = (x2 - x1) * 111320 * Math.cos((y1 + y2) / 2 * Math.PI / 180), hm = (y2 - y1) * 110574;
+  const px = v => Math.max(50, Math.min(4000, Math.round(v / 0.53)));
+  const u = PARCEL_SVC + '/identify?' + new URLSearchParams({f: 'json', geometryType: geomType, geometry: geom, sr: 4326, layers: 'all:0', tolerance: 0,
+    mapExtent: ext.join(','), imageDisplay: `${px(wm)},${px(hm)},96`, returnGeometry: 'true', geometryPrecision: 8});
+  let r;
+  try { r = await fetch(u); } catch (e) { throw new Error('Could not reach the TxGIO parcel service. Check your connection, then try again.'); }
+  const j = await r.json();
+  if (j.error) throw new Error('Parcel service error: ' + (j.error.message || 'unknown'));
+  const seen = new Set();
+  return (j.results || []).map(toParcel).filter(p => p.rings.length && !seen.has(p.key) && seen.add(p.key));
+}
+
+let selParcels = [];   // parcels picked as the boundary
+let picking = false;
+function setPicking(on) {
+  picking = on; $('btnParcel').setAttribute('aria-pressed', on); $('btnParcel').textContent = on ? 'Done picking' : 'Pick parcels';
+  map.getContainer().classList.toggle('picking', on);
+  if (on) { polyDraw.disable(); rectDraw.disable(); if (!map.hasLayer(parcelTiles)) parcelTiles.addTo(map); if (map.getZoom() < 15) say('Zoom in to the site, then click parcels to add or remove them.'); else say('Click parcels to add or remove them.'); }
+  else if (/^(Click parcels|Zoom in to the site)/.test($('status').textContent)) say('');
+}
+$('btnParcel').onclick = () => setPicking(!picking);
+function parcelAcres(p) { const P = proj4('EPSG:4326', ZONES[$('zone').value].def); return outerRings(p.rings).reduce((s, r) => s + ringArea(r.map(q => P.forward(q))), 0) / 43560; }
+function renderParcels() {
+  const ul = $('parcelList'); ul.hidden = !selParcels.length; ul.innerHTML = '';
+  for (const p of selParcels) {
+    const li = document.createElement('li'), b = document.createElement('b'), s1 = document.createElement('span'), s2 = document.createElement('span'), x = document.createElement('button');
+    b.textContent = p.owner || 'Owner not listed';
+    s1.textContent = `${p.county ? p.county + ' Co. · ' : ''}Prop ID ${p.id || '—'} · ${parcelAcres(p).toFixed(2)} ac${p.situs ? ' · ' + p.situs : ''}`;
+    s2.textContent = p.legal; x.type = 'button'; x.textContent = 'Remove'; x.setAttribute('aria-label', 'Remove parcel ' + (p.id || ''));
+    x.onclick = () => { selParcels = selParcels.filter(q => q !== p); applyParcels(); };
+    li.append(b, x, s1); if (p.legal) li.append(s2); ul.append(li);
+  }
+}
+function applyParcels() {
+  renderParcels();
+  if (!selParcels.length) { if (boundary) map.removeLayer(boundary); boundary = null; contourLayer.clearLayers(); $('results').hidden = true; updateInfo(); return; }
+  setBoundary(selParcels.flatMap(p => outerRings(p.rings)), false, true);
+}
+map.on('click', async e => {
+  if (!picking) return;
+  const {lat, lng} = e.latlng, b = map.getBounds();
+  say('Looking up parcel…');
+  try {
+    const hits = await identifyParcels('esriGeometryPoint', `${lng},${lat}`, [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]);
+    if (!hits.length) return say(map.getZoom() < 14 ? 'Zoom in closer, then click the parcel.' : 'No parcel at that spot (road or right-of-way?). Try clicking inside the lot.', 'err');
+    const h = hits[0], i = selParcels.findIndex(p => p.key === h.key);
+    if (i >= 0) selParcels.splice(i, 1); else selParcels.push(h);
+    applyParcels();
+    say(i >= 0 ? `Removed ${h.owner || 'parcel'} (${h.id}).` : `Added ${h.owner || 'parcel'} (${h.id}). Click more parcels, or press Done picking.`, 'ok');
+  } catch (err) { say(err.message, 'err'); }
+});
+
 // ---------- Run ----------
 async function lidarSources(P, b) {
   try {
@@ -544,6 +696,12 @@ $('btnRun').onclick = async () => {
 
     say(`Requesting ${W.toLocaleString()} × ${H.toLocaleString()} elevation grid from USGS 3DEP…`); prog(0.08);
     const srcP = lidarSources(P, [xa, ya, xb, yb]);
+    let parcP = null;
+    if ($('incParcels').checked) {
+      const cs = [[xa, ya], [xb, ya], [xb, yb], [xa, yb]].map(q => P.inverse(q)), lo = cs.map(q => q[0]), la = cs.map(q => q[1]);
+      const env = [Math.min(...lo), Math.min(...la), Math.max(...lo), Math.max(...la)];
+      parcP = identifyParcels('esriGeometryEnvelope', env.join(','), env).catch(e => ({error: e.message}));
+    }
     const url = 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?' + new URLSearchParams({
       bbox: [xa, ya, xb, yb].join(','), bboxSR: zone, imageSR: zone, size: `${W},${H}`, format: 'tiff', pixelType: 'F32',
       noData: '-9999', noDataInterpretation: 'esriNoDataMatchAny', interpolation: 'RSP_BilinearInterpolation', adjustAspectRatio: 'false', f: 'image'});
@@ -584,7 +742,31 @@ $('btnRun').onclick = async () => {
     for (const l of lines) L.polyline(l.pts.map(q => { const [lo, la] = P.inverse(q); return [la, lo]; }), {renderer: rend, color: l.major ? '#d9844f' : '#f3c9a0', weight: l.major ? 1.8 : 0.7, opacity: l.major ? 0.95 : 0.75, interactive: false}).addTo(contourLayer);
     if (!map.hasLayer(contourLayer)) contourLayer.addTo(map);
 
-    result = {zone, Z, sp, lines, z: zc, mask, w, h, gx0, gy0, gcell, minor, major, sources: null, stamp: new Date()};
+    let parcels = null;
+    if (parcP) {
+      say('Adding parcel lines…'); prog(0.92);
+      const got = await parcP;
+      if (got.error) parcels = {error: got.error};
+      else {
+        const rect = [xa, ya, xb, yb], th = Math.max(2, gcell * 1.5), lim = [xa + th * 8, ya + th * 4, xb - th * 8, yb - th * 4];
+        const pip = ([x, y], r) => { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const [xi, yi] = r[i], [xj, yj] = r[j]; if ((yi > y) !== (yj > y) && x < xi + (y - yi) * (xj - xi) / (yj - yi)) c = !c; } return c; };
+        const selKeys = new Set(selParcels.map(q => q.key)), pl = [], labels = [], list = [];
+        for (const q of got) {
+          const rs = outerRings(q.rings).map(r => r.map(v => P.forward(v)));
+          for (const r of rs) pl.push(...clipToRect(r, true, rect));
+          const big = rs.reduce((m, r) => ringArea(r) > ringArea(m) ? r : m, rs[0]), acres = rs.reduce((t, r) => t + ringArea(r), 0) / 43560;
+          const ip = interiorPoint(big, [-1e12, -1e12, 1e12, 1e12]);
+          const subject = selKeys.has(q.key) || (!selKeys.size && !!ip && sp.some(r => pip(ip, r)));
+          list.push({...q, acres, subject});
+          const at = interiorPoint(big, lim);
+          if (at) labels.push({x: at[0], y: at[1], text: [(q.owner || 'OWNER NOT LISTED').toUpperCase(), 'PROP ID ' + (q.id || '-') + '  ' + acres.toFixed(2) + ' AC']});
+        }
+        list.sort((a, b) => (b.subject - a.subject) || a.owner.localeCompare(b.owner));
+        parcels = {lines: pl, labels, list};
+      }
+    }
+
+    result = {zone, Z, sp, lines, z: zc, mask, w, h, gx0, gy0, gcell, minor, major, sources: null, parcels, stamp: new Date()};
     const thisRun = result;
     $('srcInfo').textContent = 'Looking up which lidar project covers this site…';
     srcP.then(src => { if (result !== thisRun) return; thisRun.sources = src; $('srcInfo').textContent = src && src.length ? 'Lidar project covering this site: ' + src.join('; ') + '.' : 'Lidar project list unavailable; the DEM is still USGS 3DEP best-available.'; });
@@ -594,9 +776,11 @@ $('btnRun').onclick = async () => {
       ['Elevation range', `${zmin.toFixed(1)} – ${zmax.toFixed(1)} ft`], ['Mean elevation', `${(zsum / (nIn - nMissIn)).toFixed(1)} ft`],
       ['Contours', `${lines.filter(l => l.major).length.toLocaleString()} major, ${lines.filter(l => !l.major).length.toLocaleString()} minor`], ['Vertices', verts.toLocaleString()],
       ['Missing data in boundary', `${(100 * nMissIn / Math.max(1, nIn)).toFixed(1)}%`]];
+    if (parcels) rows.push(['Parcels', parcels.error ? 'unavailable' : `${parcels.list.filter(q => q.subject).length} subject, ${parcels.list.filter(q => !q.subject).length} adjoining`]);
     $('stats').innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('');
     $('results').hidden = false; prog(1);
-    say(nMissIn / Math.max(1, nIn) > 0.02 ? 'Done, but part of the boundary has no data. Check the preview before using it.' : 'Done. Review the contours on the map, then download.', nMissIn / Math.max(1, nIn) > 0.02 ? 'err' : 'ok');
+    if (parcels && parcels.error) say('Contours done, but parcels could not be added: ' + parcels.error, 'err');
+    else say(nMissIn / Math.max(1, nIn) > 0.02 ? 'Done, but part of the boundary has no data. Check the preview before using it.' : 'Done. Review the contours on the map, then download.', nMissIn / Math.max(1, nIn) > 0.02 ? 'err' : 'ok');
   } catch (e) { say(e.message || String(e), 'err'); prog(0); console.error(e); }
   btn.disabled = false;
 };
@@ -609,9 +793,14 @@ function notes() {
   return ['TOPOGRAPHY FROM USGS 3DEP LIDAR-DERIVED BARE-EARTH DEM (' + src.toUpperCase() + ')',
     'HORIZONTAL: ' + R.Z.name.toUpperCase() + ' (' + R.Z.code + ')' + (f !== 1 ? ', SURFACE COORDINATES, GRID-TO-SURFACE FACTOR ' + f.toFixed(8) : ', GRID COORDINATES'),
     'VERTICAL: NAVD88, US SURVEY FEET. CONTOUR INTERVAL ' + R.minor + ' FT, INDEX ' + R.major + ' FT.',
+    ...(hasParcels() ? ['PARCEL LINES FROM TXGIO STRATMAP LAND PARCELS (COUNTY APPRAISAL DISTRICT DATA). APPROXIMATE, NOT A BOUNDARY SURVEY.'] : []),
     'GENERATED ' + R.stamp.toISOString().slice(0, 10) + '. NOT A FIELD SURVEY. VERIFY BEFORE DESIGN USE.'];
 }
-function makeDXF() { const f = +$('csf').value || 1; return buildDXF({lines: result.lines, rings: result.sp, factor: f, label: $('lbl').checked, noteLines: notes(), textH: Math.max(2, result.gcell * 1.5)}); }
+const hasParcels = () => !!(result && result.parcels && !result.parcels.error && $('incParcels').checked);
+function makeDXF() {
+  const f = +$('csf').value || 1, pc = hasParcels() ? result.parcels : {lines: [], labels: []};
+  return buildDXF({lines: result.lines, rings: result.sp, factor: f, label: $('lbl').checked, noteLines: notes(), textH: Math.max(2, result.gcell * 1.5), parcelLines: pc.lines, parcelLabels: pc.labels});
+}
 function save(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
 function makeSCR() {
   // Script run by dragging onto the open drawing. ade_projsetwscode sets the zone Civil 3D shows under Drawing Settings > Units and Zone.
@@ -628,10 +817,13 @@ $('dlZip').onclick = async () => {
   const step = Math.max(1, Math.round((+$('ptsp').value || 10) / R.gcell));
   zip.file(n + '-points-PNEZD.csv', buildCSV(R.z, R.mask, R.w, R.h, R.gx0, R.gy0, R.gcell, step, f));
   zip.file(n + '-dem.asc', buildASC(R.z, R.mask, R.w, R.h, R.gx0, R.gy0, R.gcell, f));
+  if (hasParcels()) zip.file(n + '-parcels.csv', buildParcelCSV(R.parcels.list));
   zip.file('README.txt', [...notes(), '', 'FILES',
     n + '.dxf  Contours (V-TOPO-MAJR / V-TOPO-MINR, polylines at elevation), boundary (V-TOPO-BNDY), labels, notes.',
     n + '-points-PNEZD.csv  Grid points every ' + (step * R.gcell) + ' ft: Point, Northing, Easting, Elevation, Description.',
-    n + '-dem.asc  Esri ASCII elevation grid, ' + R.gcell * f + ' ft cells, -9999 outside the boundary.', '',
+    n + '-dem.asc  Esri ASCII elevation grid, ' + R.gcell * f + ' ft cells, -9999 outside the boundary.',
+    ...(hasParcels() ? [n + '-parcels.csv  Subject and adjoining parcels: property ID, owner, acres, situs and mailing address, legal description.',
+      '  Parcel lines are on V-PROP-LINE and owner labels on V-PROP-TEXT in the DXF.'] : []), '',
     'CIVIL 3D', '1. Open the DXF.', '2. Drag ' + n + '-setup.scr onto the drawing. It sets the coordinate system to ' + R.Z.code + ' and zooms to the site.', '   (Manual alternative: Settings > Drawing > Edit Drawing Settings > Units and Zone > ' + R.Z.code + '.)', '   Then SAVEAS to DWG.',
     '3. Surface: Create Surface, then Definition > Contours > Add, and pick the V-TOPO-MAJR and V-TOPO-MINR layers.',
     '   Or Definition > Point Files > Add with the PNEZD CSV, or Definition > DEM Files > Add with the .asc grid.'].join('\r\n'));
