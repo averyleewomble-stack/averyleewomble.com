@@ -17,6 +17,7 @@
 :root{color-scheme:light dark;--bg:light-dark(#ffffff,#141716);--ink:light-dark(#1b1e1c,#e7e5df);--mute:light-dark(#5d635f,#9ba19c);--line:light-dark(#dfe1dc,#2b302d);--field:light-dark(#f4f5f2,#1d211f);--brown:light-dark(#9a4f24,#d9844f);--ok:light-dark(#2f6b3a,#7cc28a);--err:light-dark(#a3261b,#ff8a7a)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Barlow,system-ui,sans-serif;overflow:hidden}
 .app{display:grid;grid-template-columns:380px minmax(0,1fr);height:100vh}
@@ -113,7 +114,7 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
     <p class="hint">Leave at 1 for grid coordinates. Enter the project's surface adjustment factor to output surface coordinates (scaled about 0,0).</p>
   </section>
 
-  <section>
+  <section id="secSurface">
     <h2>Surface and contours</h2>
     <div class="grid2">
       <label>Cell size (ft)
@@ -136,7 +137,6 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
       </label>
     </div>
     <label class="check"><input id="lbl" type="checkbox" checked> Label major contours in the DXF</label>
-    <label class="check"><input id="incParcels" type="checkbox" checked> Add parcel lines and adjoining owners to the export</label>
     <label>Point file spacing (ft), for building a TIN from points
       <input id="ptsp" type="number" min="1" step="1" value="10">
     </label>
@@ -144,6 +144,14 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
 
   <section>
     <h2>Run and export</h2>
+    <label>What to download
+      <select id="mode">
+        <option value="both" selected>LiDAR contours and parcels</option>
+        <option value="lidar">LiDAR contours only</option>
+        <option value="parcels">Parcels only</option>
+      </select>
+    </label>
+    <p id="modeHint" class="hint"></p>
     <label>Project name (used for file names)
       <input id="pname" value="site-topo">
     </label>
@@ -153,13 +161,15 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
     <div id="results" hidden>
       <dl id="stats"></dl>
       <p id="srcInfo" class="src"></p>
-      <div class="row">
-        <button id="dlDxf" type="button">Download DXF</button>
-        <button id="dlScr" type="button">Civil 3D setup (.scr)</button>
+      <div class="row" id="rowLidar">
+        <button id="dlDxf" type="button">LiDAR contours (DXF)</button>
+      </div>
+      <div class="row" id="rowParcels">
+        <button id="dlPar" type="button">Parcels (DXF)</button>
+        <button id="dlCsv" type="button">Parcel owners (CSV)</button>
       </div>
       <div class="row">
-        <button id="dlPar" type="button">Parcels only (DXF)</button>
-        <button id="dlCsv" type="button">Parcel owners (CSV)</button>
+        <button id="dlScr" type="button">Civil 3D setup (.scr)</button>
       </div>
       <button id="dlZip" type="button" style="width:100%">Full package (.zip)</button>
       <p class="hint">Open the DXF in Civil 3D, then drag the .scr file onto the drawing. It sets the coordinate system to the zone above and zooms to the site. The package holds both, plus a PNEZD point file, an Esri ASCII DEM grid, a parcel and adjoining owner list (CSV) and a README.</p>
@@ -682,85 +692,106 @@ async function lidarSources(P, b) {
   } catch (e) { return null; }
 }
 
+const wantL = () => $('mode').value !== 'parcels', wantP = () => $('mode').value !== 'lidar';
+function applyMode() {
+  const L_ = wantL(), P_ = wantP();
+  $('btnRun').textContent = L_ && P_ ? 'Fetch lidar and parcels' : L_ ? 'Fetch lidar and build contours' : 'Fetch parcels';
+  $('secSurface').hidden = !L_;
+  $('modeHint').textContent = L_ && P_ ? 'Contours and parcel linework in one DXF, plus separate parcel files.' : L_ ? 'Contours only. No parcel data is downloaded.' : 'Parcel linework and owner list only. Skips the lidar download, so it is quick.';
+  if (result && (!!result.lidar !== L_ || !!result.parcels !== P_)) { $('results').hidden = true; say('Download choice changed. Run again to build those files.'); }
+}
+{ const v = store.get('mode'); if (v) $('mode').value = v; }
+$('mode').addEventListener('change', () => { store.set('mode', $('mode').value); applyMode(); });
+
 $('btnRun').onclick = async () => {
   if (!rings.length) return say('Draw or load a boundary first.', 'err');
   const btn = $('btnRun'); btn.disabled = true; $('results').hidden = true; contourLayer.clearLayers(); prog(0.02);
+  const doL = wantL(), doP = wantP();
   try {
     const zone = $('zone').value, Z = ZONES[zone], P = proj4('EPSG:4326', Z.def);
     const cell = +$('cell').value, buf = Math.max(0, +$('buf').value || 0), minor = +$('minor').value, major = Math.max(+$('major').value, minor);
     const sp = rings.map(r => r.map(q => P.forward(q)));
-    let xa = Infinity, ya = Infinity, xb = -Infinity, yb = -Infinity;
-    for (const r of sp) for (const [x, y] of r) { xa = Math.min(xa, x); ya = Math.min(ya, y); xb = Math.max(xb, x); yb = Math.max(yb, y); }
+    let bx1 = Infinity, by1 = Infinity, bx2 = -Infinity, by2 = -Infinity;
+    for (const r of sp) for (const [x, y] of r) { bx1 = Math.min(bx1, x); by1 = Math.min(by1, y); bx2 = Math.max(bx2, x); by2 = Math.max(by2, y); }
+    // Parcel linework is clipped to the boundary's extent plus the buffer, the same edge the contours stop at
+    const rect = [bx1 - buf, by1 - buf, bx2 + buf, by2 + buf];
     const pad = buf + 3 * cell;
-    xa = Math.floor((xa - pad) / cell) * cell; ya = Math.floor((ya - pad) / cell) * cell;
-    xb = Math.ceil((xb + pad) / cell) * cell; yb = Math.ceil((yb + pad) / cell) * cell;
+    const xa = Math.floor((bx1 - pad) / cell) * cell, ya = Math.floor((by1 - pad) / cell) * cell;
+    const xb = Math.ceil((bx2 + pad) / cell) * cell, yb = Math.ceil((by2 + pad) / cell) * cell;
     const W = Math.round((xb - xa) / cell), H = Math.round((yb - ya) / cell);
-    if (W > 8000 || H > 8000) throw new Error(`Area is ${W}×${H} cells; USGS allows 8000 per side. Use a larger cell size.`);
-    if (W * H > 30e6) throw new Error('That is too many cells for one browser run. Use a larger cell size or a smaller boundary.');
+    if (doL) {
+      if (W > 8000 || H > 8000) throw new Error(`Area is ${W}×${H} cells; USGS allows 8000 per side. Use a larger cell size.`);
+      if (W * H > 30e6) throw new Error('That is too many cells for one browser run. Use a larger cell size or a smaller boundary.');
+    }
 
-    say(`Requesting ${W.toLocaleString()} × ${H.toLocaleString()} elevation grid from USGS 3DEP…`); prog(0.08);
-    const srcP = lidarSources(P, [xa, ya, xb, yb]);
     let parcP = null;
-    if ($('incParcels').checked) {
-      const cs = [[xa, ya], [xb, ya], [xb, yb], [xa, yb]].map(q => P.inverse(q)), lo = cs.map(q => q[0]), la = cs.map(q => q[1]);
+    if (doP) {
+      const cs = [[rect[0], rect[1]], [rect[2], rect[1]], [rect[2], rect[3]], [rect[0], rect[3]]].map(q => P.inverse(q)), lo = cs.map(q => q[0]), la = cs.map(q => q[1]);
       const env = [Math.min(...lo), Math.min(...la), Math.max(...lo), Math.max(...la)];
       parcP = identifyParcels('esriGeometryEnvelope', env.join(','), env).catch(e => ({error: e.message}));
     }
-    const url = 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?' + new URLSearchParams({
-      bbox: [xa, ya, xb, yb].join(','), bboxSR: zone, imageSR: zone, size: `${W},${H}`, format: 'tiff', pixelType: 'F32',
-      noData: '-9999', noDataInterpretation: 'esriNoDataMatchAny', interpolation: 'RSP_BilinearInterpolation', adjustAspectRatio: 'false', f: 'image'});
-    let res;
-    try { res = await fetch(url); } catch (e) { throw new Error('Could not reach USGS (network or browser blocked the request). Check your connection, then try again.'); }
-    const ct = res.headers.get('content-type') || '', ab = await res.arrayBuffer();
-    if (!res.ok || /json|html|text/.test(ct)) throw new Error('USGS returned an error: ' + new TextDecoder().decode(ab).slice(0, 200));
-    say('Reading elevations…'); prog(0.4); await tick();
-    const tiff = await GeoTIFF.fromArrayBuffer(ab), img = await tiff.getImage(), ras = await img.readRasters({interleave: true});
-    const w = img.getWidth(), h = img.getHeight();
-    // Grid points are pixel centres
-    let gx0 = xa + cell / 2, gy0 = yb - cell / 2, gcell = cell;
-    try {
-      const [ox, oy] = img.getOrigin(), [rx] = img.getResolution();
-      if (Math.abs(ox - xa) < 5 * cell && Math.abs(oy - yb) < 5 * cell && Math.abs(rx - cell) < cell * 0.05) { gx0 = ox + rx / 2; gy0 = oy - rx / 2; gcell = rx; }
-    } catch (e) {}
-    const nod = img.getGDALNoData();
-    let z = new Float64Array(w * h), nNaN = 0;
-    for (let i = 0; i < w * h; i++) { const v = ras[i]; if (!isFinite(v) || v === nod || v < -500 || v > 9000) { z[i] = NaN; nNaN++; } else z[i] = v * FT_PER_M; }
 
-    say('Cutting to boundary…'); prog(0.5); await tick();
-    const mask = buildMask(sp, w, h, gx0, gy0, gcell, buf);
-    const sm = +$('smooth').value; if (sm) z = smoothGrid(z, w, h, sm);
-    const zc = new Float64Array(w * h); let nIn = 0, zmin = Infinity, zmax = -Infinity, zsum = 0, nMissIn = 0;
-    for (let i = 0; i < w * h; i++) {
-      if (mask[i]) { nIn++; if (isNaN(z[i])) { nMissIn++; zc[i] = NaN; } else { zc[i] = z[i]; zmin = Math.min(zmin, z[i]); zmax = Math.max(zmax, z[i]); zsum += z[i]; } }
-      else zc[i] = NaN;
+    let lidar = null, srcP = null;
+    if (doL) {
+      say(`Requesting ${W.toLocaleString()} × ${H.toLocaleString()} elevation grid from USGS 3DEP…`); prog(0.08);
+      srcP = lidarSources(P, [xa, ya, xb, yb]);
+      const url = 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?' + new URLSearchParams({
+        bbox: [xa, ya, xb, yb].join(','), bboxSR: zone, imageSR: zone, size: `${W},${H}`, format: 'tiff', pixelType: 'F32',
+        noData: '-9999', noDataInterpretation: 'esriNoDataMatchAny', interpolation: 'RSP_BilinearInterpolation', adjustAspectRatio: 'false', f: 'image'});
+      let res;
+      try { res = await fetch(url); } catch (e) { throw new Error('Could not reach USGS (network or browser blocked the request). Check your connection, then try again.'); }
+      const ct = res.headers.get('content-type') || '', ab = await res.arrayBuffer();
+      if (!res.ok || /json|html|text/.test(ct)) throw new Error('USGS returned an error: ' + new TextDecoder().decode(ab).slice(0, 200));
+      say('Reading elevations…'); prog(0.4); await tick();
+      const tiff = await GeoTIFF.fromArrayBuffer(ab), img = await tiff.getImage(), ras = await img.readRasters({interleave: true});
+      const w = img.getWidth(), h = img.getHeight();
+      // Grid points are pixel centres
+      let gx0 = xa + cell / 2, gy0 = yb - cell / 2, gcell = cell;
+      try {
+        const [ox, oy] = img.getOrigin(), [rx] = img.getResolution();
+        if (Math.abs(ox - xa) < 5 * cell && Math.abs(oy - yb) < 5 * cell && Math.abs(rx - cell) < cell * 0.05) { gx0 = ox + rx / 2; gy0 = oy - rx / 2; gcell = rx; }
+      } catch (e) {}
+      const nod = img.getGDALNoData();
+      let z = new Float64Array(w * h);
+      for (let i = 0; i < w * h; i++) { const v = ras[i]; z[i] = (!isFinite(v) || v === nod || v < -500 || v > 9000) ? NaN : v * FT_PER_M; }
+
+      say('Cutting to boundary…'); prog(0.5); await tick();
+      const mask = buildMask(sp, w, h, gx0, gy0, gcell, buf);
+      const sm = +$('smooth').value; if (sm) z = smoothGrid(z, w, h, sm);
+      const zc = new Float64Array(w * h); let nIn = 0, zmin = Infinity, zmax = -Infinity, zsum = 0, nMissIn = 0;
+      for (let i = 0; i < w * h; i++) {
+        if (mask[i]) { nIn++; if (isNaN(z[i])) { nMissIn++; zc[i] = NaN; } else { zc[i] = z[i]; zmin = Math.min(zmin, z[i]); zmax = Math.max(zmax, z[i]); zsum += z[i]; } }
+        else zc[i] = NaN;
+      }
+      if (!isFinite(zmin)) throw new Error('No elevation data came back for this area.');
+      if ((zmax - zmin) / minor > 2000) throw new Error('That would make more than 2,000 contour levels. Use a larger minor interval.');
+
+      say('Tracing contours…'); prog(0.62); await tick();
+      const tol = Math.max(0, +$('tol').value || 0);
+      const lines = contours(zc, w, h, gx0, gy0, gcell, minor, major).map(l => ({...l, pts: simplify(l.pts, tol, l.closed)})).filter(l => l.pts.length >= 2);
+
+      say('Drawing preview…'); prog(0.85); await tick();
+      const rend = L.canvas({padding: 0.3});
+      for (const l of lines) L.polyline(l.pts.map(q => { const [lo, la] = P.inverse(q); return [la, lo]; }), {renderer: rend, color: l.major ? '#d9844f' : '#f3c9a0', weight: l.major ? 1.8 : 0.7, opacity: l.major ? 0.95 : 0.75, interactive: false}).addTo(contourLayer);
+      if (!map.hasLayer(contourLayer)) contourLayer.addTo(map);
+      lidar = {lines, z: zc, mask, w, h, gx0, gy0, gcell, minor, major, zmin, zmax, zmean: zsum / Math.max(1, nIn - nMissIn), miss: nMissIn / Math.max(1, nIn)};
     }
-    if (!isFinite(zmin)) throw new Error('No elevation data came back for this area.');
-    if ((zmax - zmin) / minor > 2000) throw new Error('That would make more than 2,000 contour levels. Use a larger minor interval.');
 
-    say('Tracing contours…'); prog(0.62); await tick();
-    const tol = Math.max(0, +$('tol').value || 0);
-    const lines = contours(zc, w, h, gx0, gy0, gcell, minor, major).map(l => ({...l, pts: simplify(l.pts, tol, l.closed)})).filter(l => l.pts.length >= 2);
-
-    say('Drawing preview…'); prog(0.85); await tick();
-    const rend = L.canvas({padding: 0.3});
-    for (const l of lines) L.polyline(l.pts.map(q => { const [lo, la] = P.inverse(q); return [la, lo]; }), {renderer: rend, color: l.major ? '#d9844f' : '#f3c9a0', weight: l.major ? 1.8 : 0.7, opacity: l.major ? 0.95 : 0.75, interactive: false}).addTo(contourLayer);
-    if (!map.hasLayer(contourLayer)) contourLayer.addTo(map);
-
+    const textH = Math.max(2, (lidar ? lidar.gcell : cell) * 1.5);
     let parcels = null;
     if (parcP) {
-      say('Adding parcel lines…'); prog(0.92);
+      say(doL ? 'Adding parcel lines…' : 'Requesting parcels from TxGIO…'); prog(doL ? 0.92 : 0.4);
       const got = await parcP;
       if (got.error) parcels = {error: got.error};
       else {
-        // Clip parcel linework to the boundary's extent plus the buffer, the same edge the contours stop at
-        let bx1 = Infinity, by1 = Infinity, bx2 = -Infinity, by2 = -Infinity;
-        for (const r of sp) for (const [x, y] of r) { bx1 = Math.min(bx1, x); by1 = Math.min(by1, y); bx2 = Math.max(bx2, x); by2 = Math.max(by2, y); }
-        const rect = [bx1 - buf, by1 - buf, bx2 + buf, by2 + buf], th = Math.max(2, gcell * 1.5), lim = [rect[0] + th * 8, rect[1] + th * 4, rect[2] - th * 8, rect[3] - th * 4];
+        const th = textH, lim = [rect[0] + th * 8, rect[1] + th * 4, rect[2] - th * 8, rect[3] - th * 4];
         const pip = ([x, y], r) => { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const [xi, yi] = r[i], [xj, yj] = r[j]; if ((yi > y) !== (yj > y) && x < xi + (y - yi) * (xj - xi) / (yj - yi)) c = !c; } return c; };
         const selKeys = new Set(selParcels.map(q => q.key)), pl = [], labels = [], list = [];
         for (const q of got) {
           const rs = outerRings(q.rings).map(r => r.map(v => P.forward(v)));
-          for (const r of rs) pl.push(...clipToRect(r, true, rect));
+          const clipped = rs.flatMap(r => clipToRect(r, true, rect));
+          if (!clipped.length) continue; // only touches the search envelope, not the clip area
+          pl.push(...clipped);
           const big = rs.reduce((m, r) => ringArea(r) > ringArea(m) ? r : m, rs[0]), acres = rs.reduce((t, r) => t + ringArea(r), 0) / 43560;
           const ip = interiorPoint(big, [-1e12, -1e12, 1e12, 1e12]);
           const subject = selKeys.has(q.key) || (!selKeys.size && !!ip && sp.some(r => pip(ip, r)));
@@ -771,42 +802,54 @@ $('btnRun').onclick = async () => {
         list.sort((a, b) => (b.subject - a.subject) || a.owner.localeCompare(b.owner));
         parcels = {lines: pl, labels, list};
       }
+      if (!doL && parcels.error) throw new Error('Could not get parcels: ' + parcels.error);
     }
 
-    result = {zone, Z, sp, lines, z: zc, mask, w, h, gx0, gy0, gcell, minor, major, sources: null, parcels, stamp: new Date()};
+    result = {zone, Z, sp, lidar, parcels, textH, sources: null, stamp: new Date()};
     const thisRun = result;
-    $('srcInfo').textContent = 'Looking up which lidar project covers this site…';
-    srcP.then(src => { if (result !== thisRun) return; thisRun.sources = src; $('srcInfo').textContent = src && src.length ? 'Lidar project covering this site: ' + src.join('; ') + '.' : 'Lidar project list unavailable; the DEM is still USGS 3DEP best-available.'; });
-    const ac = sp.reduce((s, r) => s + ringArea(r), 0) / 43560;
-    const verts = lines.reduce((s, l) => s + l.pts.length, 0);
-    const rows = [['Area', `${ac.toLocaleString(undefined, {maximumFractionDigits: 2})} ac`], ['Grid', `${w.toLocaleString()} × ${h.toLocaleString()} at ${gcell} ft`],
-      ['Elevation range', `${zmin.toFixed(1)} – ${zmax.toFixed(1)} ft`], ['Mean elevation', `${(zsum / (nIn - nMissIn)).toFixed(1)} ft`],
-      ['Contours', `${lines.filter(l => l.major).length.toLocaleString()} major, ${lines.filter(l => !l.major).length.toLocaleString()} minor`], ['Vertices', verts.toLocaleString()],
-      ['Missing data in boundary', `${(100 * nMissIn / Math.max(1, nIn)).toFixed(1)}%`]];
+    $('srcInfo').hidden = !doL;
+    if (srcP) {
+      $('srcInfo').textContent = 'Looking up which lidar project covers this site…';
+      srcP.then(src => { if (result !== thisRun) return; thisRun.sources = src; $('srcInfo').textContent = src && src.length ? 'Lidar project covering this site: ' + src.join('; ') + '.' : 'Lidar project list unavailable; the DEM is still USGS 3DEP best-available.'; });
+    }
+    const ac = sp.reduce((s, r) => s + ringArea(r), 0) / 43560, rows = [['Area', `${ac.toLocaleString(undefined, {maximumFractionDigits: 2})} ac`]];
+    if (lidar) {
+      const ln = lidar.lines;
+      rows.push(['Grid', `${lidar.w.toLocaleString()} × ${lidar.h.toLocaleString()} at ${lidar.gcell} ft`], ['Elevation range', `${lidar.zmin.toFixed(1)} – ${lidar.zmax.toFixed(1)} ft`], ['Mean elevation', `${lidar.zmean.toFixed(1)} ft`],
+        ['Contours', `${ln.filter(l => l.major).length.toLocaleString()} major, ${ln.filter(l => !l.major).length.toLocaleString()} minor`], ['Vertices', ln.reduce((s, l) => s + l.pts.length, 0).toLocaleString()],
+        ['Missing data in boundary', `${(100 * lidar.miss).toFixed(1)}%`]);
+    }
     if (parcels) rows.push(['Parcels', parcels.error ? 'unavailable' : `${parcels.list.filter(q => q.subject).length} subject, ${parcels.list.filter(q => !q.subject).length} adjoining`]);
     $('stats').innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('');
+    // Show only the downloads this run produced
+    $('rowLidar').hidden = !lidar; $('rowParcels').hidden = !hasParcels();
     $('results').hidden = false; prog(1);
     if (parcels && parcels.error) say('Contours done, but parcels could not be added: ' + parcels.error, 'err');
-    else say(nMissIn / Math.max(1, nIn) > 0.02 ? 'Done, but part of the boundary has no data. Check the preview before using it.' : 'Done. Review the contours on the map, then download.', nMissIn / Math.max(1, nIn) > 0.02 ? 'err' : 'ok');
+    else if (lidar && lidar.miss > 0.02) say('Done, but part of the boundary has no data. Check the preview before using it.', 'err');
+    else say(lidar ? 'Done. Review the contours on the map, then download.' : `Done. ${parcels.list.length} parcels ready to download.`, 'ok');
   } catch (e) { say(e.message || String(e), 'err'); prog(0); console.error(e); }
   btn.disabled = false;
 };
 
 // ---------- Export ----------
 const fname = () => ($('pname').value.trim() || 'site-topo').replace(/[^\w.-]+/g, '-');
+const hasParcels = () => !!(result && result.parcels && !result.parcels.error);
 function notes() {
   const R = result, src = R.sources && R.sources.length ? R.sources.join('; ') : 'USGS 3DEP best-available DEM';
   const f = +$('csf').value || 1;
-  return ['TOPOGRAPHY FROM USGS 3DEP LIDAR-DERIVED BARE-EARTH DEM (' + src.toUpperCase() + ')',
+  return [...(R.lidar ? ['TOPOGRAPHY FROM USGS 3DEP LIDAR-DERIVED BARE-EARTH DEM (' + src.toUpperCase() + ')'] : []),
     'HORIZONTAL: ' + R.Z.name.toUpperCase() + ' (' + R.Z.code + ')' + (f !== 1 ? ', SURFACE COORDINATES, GRID-TO-SURFACE FACTOR ' + f.toFixed(8) : ', GRID COORDINATES'),
-    'VERTICAL: NAVD88, US SURVEY FEET. CONTOUR INTERVAL ' + R.minor + ' FT, INDEX ' + R.major + ' FT.',
+    ...(R.lidar ? ['VERTICAL: NAVD88, US SURVEY FEET. CONTOUR INTERVAL ' + R.lidar.minor + ' FT, INDEX ' + R.lidar.major + ' FT.'] : []),
     ...(hasParcels() ? ['PARCEL LINES FROM TXGIO STRATMAP LAND PARCELS (COUNTY APPRAISAL DISTRICT DATA). APPROXIMATE, NOT A BOUNDARY SURVEY.'] : []),
-    'GENERATED ' + R.stamp.toISOString().slice(0, 10) + '. NOT A FIELD SURVEY. VERIFY BEFORE DESIGN USE.'];
+    'GENERATED ' + R.stamp.toISOString().slice(0, 10) + '. ' + (R.lidar ? 'NOT A FIELD SURVEY. ' : '') + 'VERIFY BEFORE DESIGN USE.'];
 }
-const hasParcels = () => !!(result && result.parcels && !result.parcels.error && $('incParcels').checked);
 function makeDXF() {
   const f = +$('csf').value || 1, pc = hasParcels() ? result.parcels : {lines: [], labels: []};
-  return buildDXF({lines: result.lines, rings: result.sp, factor: f, label: $('lbl').checked, noteLines: notes(), textH: Math.max(2, result.gcell * 1.5), parcelLines: pc.lines, parcelLabels: pc.labels});
+  return buildDXF({lines: result.lidar.lines, rings: result.sp, factor: f, label: $('lbl').checked, noteLines: notes(), textH: result.textH, parcelLines: pc.lines, parcelLabels: pc.labels});
+}
+function makeParcelDXF() {
+  const R = result, f = +$('csf').value || 1;
+  return buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL/.test(s)), textH: R.textH, parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels});
 }
 function save(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
 function makeSCR() {
@@ -814,39 +857,38 @@ function makeSCR() {
   return ['(ade_projsetwscode "' + result.Z.code + '")', '_.ZOOM _E', '(princ "\\nCoordinate system set to ' + result.Z.code + '. Run SAVEAS to keep it as a DWG.")', ''].join('\r\n');
 }
 $('dlScr').onclick = () => { if (result) save(new Blob([makeSCR()], {type: 'text/plain'}), fname() + '-setup.scr'); };
-$('dlDxf').onclick = () => { if (result) save(new Blob([makeDXF()], {type: 'application/dxf'}), fname() + '.dxf'); };
-const parcelMiss = () => { say(result && result.parcels && result.parcels.error ? 'Parcels could not be loaded on this run: ' + result.parcels.error : 'Tick "Add parcel lines and adjoining owners to the export", then run again.', 'err'); };
-$('dlPar').onclick = () => {
-  if (!result) return; if (!hasParcels()) return parcelMiss();
-  const R = result, f = +$('csf').value || 1;
-  save(new Blob([buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL/.test(s)), textH: Math.max(2, R.gcell * 1.5), parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels})], {type: 'application/dxf'}), fname() + '-parcels.dxf');
-};
-$('dlCsv').onclick = () => { if (!result) return; if (!hasParcels()) return parcelMiss(); save(new Blob([buildParcelCSV(result.parcels.list)], {type: 'text/csv'}), fname() + '-parcels.csv'); };
+$('dlDxf').onclick = () => { if (result && result.lidar) save(new Blob([makeDXF()], {type: 'application/dxf'}), fname() + '.dxf'); };
+$('dlPar').onclick = () => { if (hasParcels()) save(new Blob([makeParcelDXF()], {type: 'application/dxf'}), fname() + '-parcels.dxf'); };
+$('dlCsv').onclick = () => { if (hasParcels()) save(new Blob([buildParcelCSV(result.parcels.list)], {type: 'text/csv'}), fname() + '-parcels.csv'); };
 $('dlZip').onclick = async () => {
-  if (!result) return; const R = result, f = +$('csf').value || 1;
+  if (!result) return; const R = result, D = R.lidar, f = +$('csf').value || 1;
   say('Packaging…');
-  const zip = new JSZip(), n = fname();
-  zip.file(n + '.dxf', makeDXF());
-  zip.file(n + '-setup.scr', makeSCR());
-  const step = Math.max(1, Math.round((+$('ptsp').value || 10) / R.gcell));
-  zip.file(n + '-points-PNEZD.csv', buildCSV(R.z, R.mask, R.w, R.h, R.gx0, R.gy0, R.gcell, step, f));
-  zip.file(n + '-dem.asc', buildASC(R.z, R.mask, R.w, R.h, R.gx0, R.gy0, R.gcell, f));
-  if (hasParcels()) {
-    zip.file(n + '-parcels.csv', buildParcelCSV(R.parcels.list));
-    zip.file(n + '-parcels.dxf', buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL/.test(s)), textH: Math.max(2, R.gcell * 1.5), parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels}));
+  const zip = new JSZip(), n = fname(), files = [];
+  let step = 1;
+  if (D) {
+    zip.file(n + '.dxf', makeDXF());
+    step = Math.max(1, Math.round((+$('ptsp').value || 10) / D.gcell));
+    zip.file(n + '-points-PNEZD.csv', buildCSV(D.z, D.mask, D.w, D.h, D.gx0, D.gy0, D.gcell, step, f));
+    zip.file(n + '-dem.asc', buildASC(D.z, D.mask, D.w, D.h, D.gx0, D.gy0, D.gcell, f));
+    files.push(n + '.dxf  Contours (V-TOPO-MAJR / V-TOPO-MINR, polylines at elevation), boundary (V-TOPO-BNDY), labels, notes' + (hasParcels() ? ', parcel lines (V-PROP-LINE) and owner labels (V-PROP-TEXT).' : '.'),
+      n + '-points-PNEZD.csv  Grid points every ' + (step * D.gcell) + ' ft: Point, Northing, Easting, Elevation, Description.',
+      n + '-dem.asc  Esri ASCII elevation grid, ' + D.gcell * f + ' ft cells, -9999 outside the boundary.');
   }
-  zip.file('README.txt', [...notes(), '', 'FILES',
-    n + '.dxf  Contours (V-TOPO-MAJR / V-TOPO-MINR, polylines at elevation), boundary (V-TOPO-BNDY), labels, notes.',
-    n + '-points-PNEZD.csv  Grid points every ' + (step * R.gcell) + ' ft: Point, Northing, Easting, Elevation, Description.',
-    n + '-dem.asc  Esri ASCII elevation grid, ' + R.gcell * f + ' ft cells, -9999 outside the boundary.',
-    ...(hasParcels() ? [n + '-parcels.csv  Subject and adjoining parcels: property ID, owner, acres, situs and mailing address, legal description.',
-      n + '-parcels.dxf  Parcel linework only (V-PROP-LINE, V-PROP-TEXT) with the boundary, clipped to the boundary extent plus the buffer.',
-      '  The main DXF carries the same parcel layers alongside the contours.'] : []), '',
-    'CIVIL 3D', '1. Open the DXF.', '2. Drag ' + n + '-setup.scr onto the drawing. It sets the coordinate system to ' + R.Z.code + ' and zooms to the site.', '   (Manual alternative: Settings > Drawing > Edit Drawing Settings > Units and Zone > ' + R.Z.code + '.)', '   Then SAVEAS to DWG.',
-    '3. Surface: Create Surface, then Definition > Contours > Add, and pick the V-TOPO-MAJR and V-TOPO-MINR layers.',
-    '   Or Definition > Point Files > Add with the PNEZD CSV, or Definition > DEM Files > Add with the .asc grid.'].join('\r\n'));
+  zip.file(n + '-setup.scr', makeSCR());
+  if (hasParcels()) {
+    zip.file(n + '-parcels.dxf', makeParcelDXF());
+    zip.file(n + '-parcels.csv', buildParcelCSV(R.parcels.list));
+    files.push(n + '-parcels.dxf  Parcel linework (V-PROP-LINE), owner labels (V-PROP-TEXT) and boundary, clipped to the boundary extent plus the buffer.',
+      n + '-parcels.csv  Subject and adjoining parcels: property ID, owner, acres, situs and mailing address, legal description.');
+  }
+  const first = D ? n + '.dxf' : n + '-parcels.dxf';
+  zip.file('README.txt', [...notes(), '', 'FILES', ...files, n + '-setup.scr  Sets the drawing coordinate system to ' + R.Z.code + '.', '',
+    'CIVIL 3D', '1. Open ' + first + '.', '2. Drag ' + n + '-setup.scr onto the drawing. It sets the coordinate system to ' + R.Z.code + ' and zooms to the site.', '   (Manual alternative: Settings > Drawing > Edit Drawing Settings > Units and Zone > ' + R.Z.code + '.)', '   Then SAVEAS to DWG.',
+    ...(D ? ['3. Surface: Create Surface, then Definition > Contours > Add, and pick the V-TOPO-MAJR and V-TOPO-MINR layers.',
+      '   Or Definition > Point Files > Add with the PNEZD CSV, or Definition > DEM Files > Add with the .asc grid.'] : [])].join('\r\n'));
   save(await zip.generateAsync({type: 'blob', compression: 'DEFLATE'}), n + '.zip'); say('Package downloaded.', 'ok');
 };
+applyMode();
 updateInfo();
 }
 </script>
