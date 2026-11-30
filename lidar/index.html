@@ -157,6 +157,10 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
         <button id="dlDxf" type="button">Download DXF</button>
         <button id="dlScr" type="button">Civil 3D setup (.scr)</button>
       </div>
+      <div class="row">
+        <button id="dlPar" type="button">Parcels only (DXF)</button>
+        <button id="dlCsv" type="button">Parcel owners (CSV)</button>
+      </div>
       <button id="dlZip" type="button" style="width:100%">Full package (.zip)</button>
       <p class="hint">Open the DXF in Civil 3D, then drag the .scr file onto the drawing. It sets the coordinate system to the zone above and zooms to the site. The package holds both, plus a PNEZD point file, an Esri ASCII DEM grid, a parcel and adjoining owner list (CSV) and a README.</p>
     </div>
@@ -748,7 +752,10 @@ $('btnRun').onclick = async () => {
       const got = await parcP;
       if (got.error) parcels = {error: got.error};
       else {
-        const rect = [xa, ya, xb, yb], th = Math.max(2, gcell * 1.5), lim = [xa + th * 8, ya + th * 4, xb - th * 8, yb - th * 4];
+        // Clip parcel linework to the boundary's extent plus the buffer, the same edge the contours stop at
+        let bx1 = Infinity, by1 = Infinity, bx2 = -Infinity, by2 = -Infinity;
+        for (const r of sp) for (const [x, y] of r) { bx1 = Math.min(bx1, x); by1 = Math.min(by1, y); bx2 = Math.max(bx2, x); by2 = Math.max(by2, y); }
+        const rect = [bx1 - buf, by1 - buf, bx2 + buf, by2 + buf], th = Math.max(2, gcell * 1.5), lim = [rect[0] + th * 8, rect[1] + th * 4, rect[2] - th * 8, rect[3] - th * 4];
         const pip = ([x, y], r) => { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) { const [xi, yi] = r[i], [xj, yj] = r[j]; if ((yi > y) !== (yj > y) && x < xi + (y - yi) * (xj - xi) / (yj - yi)) c = !c; } return c; };
         const selKeys = new Set(selParcels.map(q => q.key)), pl = [], labels = [], list = [];
         for (const q of got) {
@@ -808,6 +815,13 @@ function makeSCR() {
 }
 $('dlScr').onclick = () => { if (result) save(new Blob([makeSCR()], {type: 'text/plain'}), fname() + '-setup.scr'); };
 $('dlDxf').onclick = () => { if (result) save(new Blob([makeDXF()], {type: 'application/dxf'}), fname() + '.dxf'); };
+const parcelMiss = () => { say(result && result.parcels && result.parcels.error ? 'Parcels could not be loaded on this run: ' + result.parcels.error : 'Tick "Add parcel lines and adjoining owners to the export", then run again.', 'err'); };
+$('dlPar').onclick = () => {
+  if (!result) return; if (!hasParcels()) return parcelMiss();
+  const R = result, f = +$('csf').value || 1;
+  save(new Blob([buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL/.test(s)), textH: Math.max(2, R.gcell * 1.5), parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels})], {type: 'application/dxf'}), fname() + '-parcels.dxf');
+};
+$('dlCsv').onclick = () => { if (!result) return; if (!hasParcels()) return parcelMiss(); save(new Blob([buildParcelCSV(result.parcels.list)], {type: 'text/csv'}), fname() + '-parcels.csv'); };
 $('dlZip').onclick = async () => {
   if (!result) return; const R = result, f = +$('csf').value || 1;
   say('Packaging…');
@@ -817,13 +831,17 @@ $('dlZip').onclick = async () => {
   const step = Math.max(1, Math.round((+$('ptsp').value || 10) / R.gcell));
   zip.file(n + '-points-PNEZD.csv', buildCSV(R.z, R.mask, R.w, R.h, R.gx0, R.gy0, R.gcell, step, f));
   zip.file(n + '-dem.asc', buildASC(R.z, R.mask, R.w, R.h, R.gx0, R.gy0, R.gcell, f));
-  if (hasParcels()) zip.file(n + '-parcels.csv', buildParcelCSV(R.parcels.list));
+  if (hasParcels()) {
+    zip.file(n + '-parcels.csv', buildParcelCSV(R.parcels.list));
+    zip.file(n + '-parcels.dxf', buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL/.test(s)), textH: Math.max(2, R.gcell * 1.5), parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels}));
+  }
   zip.file('README.txt', [...notes(), '', 'FILES',
     n + '.dxf  Contours (V-TOPO-MAJR / V-TOPO-MINR, polylines at elevation), boundary (V-TOPO-BNDY), labels, notes.',
     n + '-points-PNEZD.csv  Grid points every ' + (step * R.gcell) + ' ft: Point, Northing, Easting, Elevation, Description.',
     n + '-dem.asc  Esri ASCII elevation grid, ' + R.gcell * f + ' ft cells, -9999 outside the boundary.',
     ...(hasParcels() ? [n + '-parcels.csv  Subject and adjoining parcels: property ID, owner, acres, situs and mailing address, legal description.',
-      '  Parcel lines are on V-PROP-LINE and owner labels on V-PROP-TEXT in the DXF.'] : []), '',
+      n + '-parcels.dxf  Parcel linework only (V-PROP-LINE, V-PROP-TEXT) with the boundary, clipped to the boundary extent plus the buffer.',
+      '  The main DXF carries the same parcel layers alongside the contours.'] : []), '',
     'CIVIL 3D', '1. Open the DXF.', '2. Drag ' + n + '-setup.scr onto the drawing. It sets the coordinate system to ' + R.Z.code + ' and zooms to the site.', '   (Manual alternative: Settings > Drawing > Edit Drawing Settings > Units and Zone > ' + R.Z.code + '.)', '   Then SAVEAS to DWG.',
     '3. Surface: Create Surface, then Definition > Contours > Add, and pick the V-TOPO-MAJR and V-TOPO-MINR layers.',
     '   Or Definition > Point Files > Add with the PNEZD CSV, or Definition > DEM Files > Add with the .asc grid.'].join('\r\n'));
