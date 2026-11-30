@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tickline | Avery Lee Womble</title>
-<meta name="description" content="Tickline: a live board for the 15-minute crypto Up or Down markets on Kalshi and Polymarket US.">
+<meta name="description" content="Tickline: a live board for the 15-minute crypto Up or Down markets on Kalshi.">
 <link rel="stylesheet" href="../style.css">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -130,7 +130,7 @@ body { background: var(--bg); color: var(--text); }
 <main class="tl">
   <a class="back" href="../index.html">&larr; Back to the tree</a>
   <h1>Tickline</h1>
-  <p class="lede">A live board for the 15-minute crypto Up or Down markets on Kalshi and Polymarket US. It shows the price to beat, the clock, which side the indicators lean, and how the market's odds compare to a simple model.</p>
+  <p class="lede">A live board for Kalshi's 15-minute crypto Up or Down markets. It shows the price to beat, the clock, the chance the side ahead flips before the close, and which way the indicators lean.</p>
 
   <div class="bar">
     <nav class="tabs" id="coins" aria-label="Coin">
@@ -160,7 +160,7 @@ body { background: var(--bg); color: var(--text); }
 
     <section class="grid-2" aria-label="Venue prices">
       <div class="card" id="v-kalshi"></div>
-      <div class="card" id="v-poly"></div>
+      <div class="card"><div class="card-h"><h3>Flip chance</h3><span class="small num" id="flipTag"></span></div><div class="card-b" id="flip"></div></div>
     </section>
 
     <section class="grid-3">
@@ -177,15 +177,15 @@ body { background: var(--bg); color: var(--text); }
 
   <h2 class="sec">How these markets work</h2>
   <div class="explain">
-    <div class="card"><div class="card-b"><h3>The price to beat</h3><p>Each window lasts 15 minutes. Its starting price is the average of CF Benchmarks' BRTI index over the last minute before the window opens. Both apps use the same number.</p></div></div>
+    <div class="card"><div class="card-b"><h3>The price to beat</h3><p>Each window lasts 15 minutes. Its starting price is the average of CF Benchmarks' BRTI index over the last minute before the window opens.</p></div></div>
     <div class="card"><div class="card-b"><h3>How it settles</h3><p>The closing price is worked out the same way, from the last minute before the window ends. If the close is at or above the price to beat, Up pays $1 a share; otherwise Down does.</p></div></div>
-    <div class="card"><div class="card-b"><h3>Why the apps differ</h3><p>Kalshi and Polymarket US have separate order books with different traders, so the same side can cost a few cents more on one app. The board flags the cheaper one when it can see both.</p></div></div>
+    <div class="card"><div class="card-b"><h3>Flip chance</h3><p>The chance the side ahead right now ends up losing. It comes from how far the price is from the price to beat, how much the price has been moving and how long is left. Big moves happen more often than a bell curve says, so it uses fatter tails, fitted to thousands of past Kalshi windows.</p></div></div>
   </div>
 
   <div class="fineprint">
-    <p><b>Where the numbers come from.</b> Kalshi and Polymarket US prices and prices to beat come from their public market data; Kalshi's passes through a small relay because Kalshi doesn't let web pages read it directly. Past results come from Polymarket US. Both apps settle on CF Benchmarks' BRTI, a licensed index built from several exchanges' order books. The spot price here blends the bid/ask midpoints on three of those exchanges (Coinbase, Kraken and Gemini), so it tracks BRTI closely but isn't the settlement price. Candles and trades come from Coinbase.</p>
-    <p><b>The model</b> is a simple volatility estimate: it asks how likely the price is to finish above the price to beat, given the current gap, the time left and how much the price has been moving. It is not a forecast and not advice.</p>
-    <p>Not affiliated with Kalshi, Polymarket or Coinbase. Nothing here is financial advice.</p>
+    <p><b>Where the numbers come from.</b> Kalshi prices, prices to beat and past results come from Kalshi's public market data, passed through a small relay because Kalshi doesn't let web pages read it directly. Kalshi settles on CF Benchmarks' BRTI, a licensed index built from several exchanges' order books. The spot price here blends the bid/ask midpoints on three of those exchanges (Coinbase, Kraken and Gemini), so it tracks BRTI closely but isn't the settlement price. Candles and trades come from Coinbase.</p>
+    <p><b>Flip chance</b> is a statistical estimate, not a forecast and not advice. It assumes the price is as likely to go up as down from here.</p>
+    <p>Not affiliated with Kalshi or Coinbase. Nothing here is financial advice.</p>
   </div>
 </main>
 
@@ -199,12 +199,12 @@ body { background: var(--bg); color: var(--text); }
   const KALSHI_PROXY = 'https://tickline-kalshi.averyleewomble.workers.dev';
 
   const COINS = {
-    btc: { poly: 'btc', cb: 'BTC-USD', kr: 'XBTUSD', ge: 'btcusd', big: 25000, kalshi: 'kxbtc15m' },
-    eth: { poly: 'eth', cb: 'ETH-USD', kr: 'ETHUSD', ge: 'ethusd', big: 15000, kalshi: 'kxeth15m' },
-    sol: { poly: 'sol', cb: 'SOL-USD', kr: 'SOLUSD', ge: 'solusd', big: 5000, kalshi: 'kxsol15m' },
-    xrp: { poly: 'xrp', cb: 'XRP-USD', kr: 'XRPUSD', ge: 'xrpusd', big: 5000, kalshi: 'kxxrp15m' },
+    btc: { cb: 'BTC-USD', kr: 'XBTUSD', ge: 'btcusd', big: 25000, kalshi: 'kxbtc15m' },
+    eth: { cb: 'ETH-USD', kr: 'ETHUSD', ge: 'ethusd', big: 15000, kalshi: 'kxeth15m' },
+    sol: { cb: 'SOL-USD', kr: 'SOLUSD', ge: 'solusd', big: 5000, kalshi: 'kxsol15m' },
+    xrp: { cb: 'XRP-USD', kr: 'XRPUSD', ge: 'xrpusd', big: 5000, kalshi: 'kxxrp15m' },
   };
-  const POLY = 'https://gateway.polymarket.us/v1', CB = 'https://api.exchange.coinbase.com', WIN = 900;
+  const CB = 'https://api.exchange.coinbase.com', WIN = 900;
   const POLL_MS = RELAY ? 1000 : 2000;
 
   const $ = (id) => document.getElementById(id);
@@ -220,30 +220,6 @@ body { background: var(--bg); color: var(--text); }
     catch (err) { if (e) return e.val; throw err; }
   }
   const num = (x) => x == null || x === '' ? null : +x;
-  const slugAt = (cfg, start) => {
-    const d = new Date(start * 1000), p = (n) => String(n).padStart(2, '0');
-    return `${cfg.poly}-updown-15m-${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}z`;
-  };
-  const eventAt = (cfg, start, ttl) => cached('ev:' + slugAt(cfg, start), ttl, () => getJSON(`${POLY}/events/slug/${slugAt(cfg, start)}`))
-    .then((d) => d && d.event && d.event.markets && d.event.markets[0]).catch(() => null);
-
-  async function polyVenue(cfg, start) {
-    const m = await eventAt(cfg, start, 30000);
-    if (!m) return { available: false };
-    const terms = m.assetPriceTerms || {};
-    const book = await cached('book:' + m.slug, 1500, () => getJSON(`${POLY}/markets/${m.slug}/book`)).catch(() => null);
-    const md = (book && book.marketData) || {};
-    const bids = (md.bids || []).map((b) => +b.px.value), offers = (md.offers || []).map((b) => +b.px.value);
-    const bid = bids.length ? Math.max(...bids) : null, ask = offers.length ? Math.min(...offers) : null;
-    const st = md.stats || {};
-    return {
-      available: true, priceToBeat: terms.priceToBeat ? +terms.priceToBeat.value : null,
-      upAsk: ask, upBid: bid, downAsk: bid == null ? null : +(1 - bid).toFixed(4), downBid: ask == null ? null : +(1 - ask).toFixed(4),
-      last: st.lastTradePx ? +st.lastTradePx.value : null, volume: num(st.sharesTraded),
-      url: 'https://polymarket.us/market/' + slugAt(cfg, start),
-    };
-  }
-
   async function kalshiVenue(cfg) {
     const url = 'https://kalshi.com/markets/' + cfg.kalshi;
     if (!KALSHI_PROXY) return { available: false, blocked: true, url };
@@ -261,17 +237,13 @@ body { background: var(--bg); color: var(--text); }
     };
   }
 
-  async function polyResults(cfg, start) {
-    const starts = Array.from({ length: 11 }, (_, i) => start - WIN * (i + 1));
-    const ms = await Promise.all(starts.map((s) => eventAt(cfg, s, 3600000)));
-    const out = [];
-    ms.forEach((m, i) => {
-      const t = m && m.assetPriceTerms;
-      const p = t && t.priceToBeat && +t.priceToBeat.value, s = t && t.settlementPrice && +t.settlementPrice.value;
-      if (!p || !s) { cache.delete('ev:' + slugAt(cfg, starts[i])); return; } // not settled yet: ask again next time
-      out.push({ start: new Date(starts[i] * 1000).toISOString(), priceToBeat: p, settle: s, result: s >= p ? 'up' : 'down' });
-    });
-    return out.slice(0, 10).reverse();
+  // Last 10 settled windows, from Kalshi (through the relay).
+  async function kalshiResults(cfg) {
+    if (!KALSHI_PROXY) return [];
+    const d = await getJSON(`${KALSHI_PROXY}/markets?series=${cfg.kalshi}&status=settled`);
+    return (d.markets || []).filter((m) => m.result === 'yes' || m.result === 'no')
+      .sort((a, b) => Date.parse(a.open_time) - Date.parse(b.open_time)).slice(-10)
+      .map((m) => ({ start: m.open_time, priceToBeat: num(m.floor_strike), settle: num(m.expiration_value), result: m.result === 'yes' ? 'up' : 'down' }));
   }
 
   // ---------- indicators ----------
@@ -308,13 +280,47 @@ body { background: var(--bg); color: var(--text); }
     if (ptb) { const g = (c.at(-1) / ptb - 1) * 100; out.push({ label: 'vs price to beat', value: r(g, 3), lean: g >= 0 ? 'up' : 'down', note: g >= 0 ? 'currently above' : 'currently below' }); }
     return out;
   }
-  function volModel(candles, price, ptb, secsLeft) {
-    if (!candles || candles.length < 32 || !price || !ptb) return null;
-    const c = candles.slice(-61).map((k) => +k[4]), rets = [];
-    for (let i = 1; i < c.length; i++) rets.push(Math.log(c[i] / c[i - 1]));
-    const s = sd(rets); if (!s) return null;
-    const z = Math.log(price / ptb) / (s * Math.sqrt(Math.max(secsLeft / 60, 1 / 60)));
-    return { up: r(ncdf(z), 4), sigmaPerMin: r(s * 100, 4), z: r(z, 3) };
+  // Flip chance: the probability that the side ahead right now loses at settlement.
+  // Kalshi settles on the 60-second average before the close, so with τ ≥ 60 s left the spread is σ·√(τ − 40);
+  // in the last minute part of the average is already locked in (estimated here from the ticks this page saw).
+  // Tails: Student-t with 4 degrees of freedom; volatility × 1.05. Both fitted on 10,366 checks of past Kalshi windows.
+  const FLIP = { k: 1.05, df: 4 };
+  const tTable = (() => {
+    const df = FLIP.df, sc = Math.sqrt(df / (df - 2)), lg = (x) => { // log-gamma (Lanczos)
+      const g = [676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+      if (x < 0.5) return Math.log(Math.PI / Math.sin(Math.PI * x)) - lg(1 - x);
+      x -= 1; let a = 0.99999999999980993; const t = x + 7.5; g.forEach((c, i) => a += c / (x + i + 1));
+      return 0.5 * Math.log(2 * Math.PI) + (x + 0.5) * Math.log(t) - t + Math.log(a);
+    };
+    const c = Math.exp(lg((df + 1) / 2) - lg(df / 2)) / Math.sqrt(df * Math.PI), pdf = (x) => c * (1 + x * x / df) ** (-(df + 1) / 2);
+    const cdf = [0.5];
+    for (let i = 0; i < 2400; i++) { const a = i * 0.005, b = a + 0.005; cdf.push(cdf[i] + (pdf(a * sc) + 4 * pdf((a + b) / 2 * sc) + pdf(b * sc)) / 6 * 0.005 * sc); }
+    return cdf;
+  })();
+  const tail = (z) => { const i = z / 0.005; if (i >= tTable.length - 1) return 1e-9; const lo = Math.floor(i); return Math.max(1 - (tTable[lo] + (tTable[lo + 1] - tTable[lo]) * (i - lo)), 1e-9); };
+  function flipModel(candles, price, ptb, secsLeft, lockedAvg) {
+    if (!candles || !price || !ptb || secsLeft <= 0) return null;
+    const done = candles.filter((k) => k[0] + 60 <= Date.now() / 1000).slice(-31).map((k) => +k[4]);
+    if (done.length < 22) return null;
+    const rets = []; for (let i = 1; i < done.length; i++) rets.push(Math.log(done[i] / done[i - 1]));
+    const m = rets.reduce((a, b) => a + b, 0) / rets.length, sMin = Math.sqrt(rets.reduce((a, x) => a + (x - m) ** 2, 0) / (rets.length - 1));
+    if (!sMin) return null;
+    const sig = sMin / Math.sqrt(60);
+    let center, spread;
+    if (secsLeft >= 60 || lockedAvg == null) {
+      center = Math.log(price / ptb); spread = FLIP.k * sig * Math.sqrt(secsLeft >= 60 ? secsLeft - 40 : secsLeft ** 3 / 10800);
+    } else {
+      const locked = (60 - secsLeft) / 60;
+      center = Math.log((locked * lockedAvg + (1 - locked) * price) / ptb); spread = FLIP.k * sig * (secsLeft / 60) * Math.sqrt(secsLeft / 3);
+    }
+    const flip = Math.min(tail(Math.abs(center) / spread), 0.5), leader = center >= 0 ? 'up' : 'down';
+    return { leader, flip: r(flip, 4), upChance: r(leader === 'up' ? 1 - flip : flip, 4), z: r(center / spread, 3), sigmaPerMin: r(sMin * 100, 4) };
+  }
+  // Average of the spot ticks this page has seen since the settlement minute began (null if too few).
+  function lockedAverage(coin, startIso, endMs) {
+    const arr = state.ticks[coin + '|' + startIso]; if (!arr) return null;
+    const pts = arr.filter(([t]) => t >= endMs - 60000 && t <= Date.now());
+    return pts.length >= 3 ? pts.reduce((a, [, v]) => a + v, 0) / pts.length : null;
   }
   function orderFlow(trades, big) {
     if (!trades || !trades.length) return null;
@@ -350,37 +356,31 @@ body { background: var(--bg); color: var(--text); }
 
   async function browserBoard(coin) {
     const cfg = COINS[coin], now = Date.now() / 1000, start = Math.floor(now / WIN) * WIN, end = start + WIN;
-    const [kalshi, poly, spot, candles, trades, results] = await Promise.all([
+    const [kalshi, spot, candles, trades, results] = await Promise.all([
       kalshiVenue(cfg),
-      polyVenue(cfg, start).catch(() => ({ available: false })),
       spotBlend(cfg).catch(() => null),
       cached('cd:' + cfg.cb, 15000, () => getJSON(`${CB}/products/${cfg.cb}/candles?granularity=60`).then((d) => d.sort((a, b) => a[0] - b[0]))).catch(() => null),
       cached('tr:' + cfg.cb, 3000, () => getJSON(`${CB}/products/${cfg.cb}/trades?limit=200`)).catch(() => null),
-      cached('res:' + coin + start, 20000, () => polyResults(cfg, start)).catch(() => []),
+      cached('res:' + coin + start, 20000, () => kalshiResults(cfg)).catch(() => []),
     ]);
-    if (!spot && !poly.available && !kalshi.available) throw new Error('no data');
+    if (!spot && !kalshi.available) throw new Error('no data');
     const price = spot ? spot.price : null;
-    const ptb = (kalshi.available && kalshi.priceToBeat) || (poly.available && poly.priceToBeat) || null;
-    const both = kalshi.available && poly.available;
-    const cheaper = {};
-    if (both) for (const side of ['upAsk', 'downAsk']) {
-      const a = kalshi[side], b = poly[side];
-      if (a != null && b != null) cheaper[side] = a < b ? 'kalshi' : b < a ? 'poly' : 'tie';
-    }
-    const mids = [kalshi, poly].filter((v) => v.available && v.upAsk != null && v.upBid != null).map((v) => (v.upAsk + v.upBid) / 2);
+    const ptb = (kalshi.available && kalshi.priceToBeat) || null;
+    const mids = [kalshi].filter((v) => v.available && v.upAsk != null && v.upBid != null).map((v) => (v.upAsk + v.upBid) / 2);
+    const startIso = new Date(start * 1000).toISOString();
+    const flip = flipModel(candles, price, ptb, end - now, end - now < 60 ? lockedAverage(coin, startIso, end * 1000) : null);
     return {
       coin, serverTime: new Date().toISOString(),
       window: { start: new Date(start * 1000).toISOString(), end: new Date(end * 1000).toISOString() },
       priceToBeat: ptb,
-      ptbAgree: both && kalshi.priceToBeat && poly.priceToBeat ? Math.abs(kalshi.priceToBeat - poly.priceToBeat) < 0.01 : null,
       spot: spot,
-      venues: { kalshi, poly },
-      cheaper, marketUp: mids.length ? mids.reduce((s, x) => s + x, 0) / mids.length : null,
-      model: volModel(candles, price, ptb, end - now),
+      venues: { kalshi },
+      marketUp: mids.length ? mids.reduce((s, x) => s + x, 0) / mids.length : null,
+      flip, model: flip && { up: flip.upChance, sigmaPerMin: flip.sigmaPerMin, z: flip.z },
       indicators: indicators(candles, price, ptb),
       flow: orderFlow(trades, cfg.big),
       windowCandles: candles ? candles.filter((k) => k[0] >= start).map((k) => [k[0], k[4]]) : [],
-      results, resultsSource: 'Polymarket US',
+      results, resultsSource: 'Kalshi',
     };
   }
   const relayBoard = (coin) => getJSON(`${RELAY}/api/board?coin=${coin}`).then((d) => (d.resultsSource = 'Kalshi', d));
@@ -433,7 +433,7 @@ body { background: var(--bg); color: var(--text); }
 
   // ---------- rendering ----------
   function render(d) {
-    renderHero(d); renderVenue('kalshi', 'Kalshi', d); renderVenue('poly', 'Polymarket US', d);
+    renderHero(d); renderVenue('kalshi', 'Kalshi', d); renderFlip(d);
     renderModel(d); renderIndicators(d); renderFlow(d); renderResults(d);
     if (d) drawChart(d); else $('chart').innerHTML = '';
   }
@@ -442,11 +442,11 @@ body { background: var(--bg); color: var(--text); }
     if (!d) { ['ptb', 'spot', 'gap', 'gapPct', 'windowTxt'].forEach((id) => $(id).textContent = '—'); return; }
     const p = d.priceToBeat, s = d.spot && d.spot.price;
     $('ptb').textContent = money(p);
-    $('ptbNote').textContent = d.ptbAgree === true ? 'Kalshi and Polymarket match' : d.ptbAgree === false ? 'Apps differ, showing Kalshi' : 'Window opening price';
+    $('ptbNote').textContent = 'Set by Kalshi at the window open';
     $('spot').textContent = money(s);
     const src = d.spot && d.spot.sources;
     $('spotNote').textContent = src ? (src.length > 1 ? 'Blend of ' + src.join(', ') : src[0] + ' only') : 'BRTI stand-in';
-    $('spotNote').title = 'Average of the bid/ask midpoints on exchanges that feed CF Benchmarks’ BRTI, the index both apps settle on';
+    $('spotNote').title = 'Average of the bid/ask midpoints on exchanges that feed CF Benchmarks’ BRTI, the index Kalshi settles on';
     if (p && s) {
       const g = s - p;
       $('gap').textContent = (g >= 0 ? '+' : '−') + money(Math.abs(g), dec(p));
@@ -474,19 +474,34 @@ body { background: var(--bg); color: var(--text); }
     const v = d && d.venues[key];
     let body;
     if (!d) body = '<div class="na">Loading…</div>';
-    else if (v && v.blocked) body = `<p class="note">Kalshi doesn't let web pages read its prices directly, so this board can't show them here. The two apps usually sit within a few cents of each other; <a href="${esc(v.url)}" target="_blank" rel="noopener">check Kalshi's current price ↗</a></p>`;
+    else if (v && v.blocked) body = `<p class="note">Kalshi doesn't let web pages read its prices directly, so this board can't show them here. <a href="${esc(v.url)}" target="_blank" rel="noopener">check Kalshi's current price ↗</a></p>`;
     else if (v && v.error) body = `<div class="na">Couldn't reach ${esc(name)} just now. Retrying…</div>`;
     else if (!v || !v.available) body = '<div class="na">No open market for this window yet</div>';
     else {
-      const badge = (side) => d.cheaper && d.cheaper[side] === key ? '<span class="badge">Cheaper here</span>' : '';
       body = `<div class="sides">
-          <div class="side u">${badge('upAsk')}<div class="k">Buy Up</div><div class="p num">${cents(v.upAsk)}</div><div class="b num">bid ${cents(v.upBid)}</div></div>
-          <div class="side d">${badge('downAsk')}<div class="k">Buy Down</div><div class="p num">${cents(v.downAsk)}</div><div class="b num">bid ${cents(v.downBid)}</div></div>
+          <div class="side u"><div class="k">Buy Up</div><div class="p num">${cents(v.upAsk)}</div><div class="b num">bid ${cents(v.upBid)}</div></div>
+          <div class="side d"><div class="k">Buy Down</div><div class="p num">${cents(v.downAsk)}</div><div class="b num">bid ${cents(v.downBid)}</div></div>
         </div>
         <div class="meta"><span class="num">Last ${cents(v.last)} · Vol ${compact(v.volume)}</span><a href="${esc(v.url)}" target="_blank" rel="noopener">Open on ${esc(name)} ↗</a></div>`;
     }
     const sum = v && v.available && v.upAsk != null && v.downAsk != null ? 'Up + Down = ' + cents(v.upAsk + v.downAsk) : '';
     $('v-' + key).innerHTML = `<div class="card-h"><h3 class="venue-name">${name}</h3><span class="small num">${sum}</span></div><div class="card-b">${body}</div>`;
+  }
+
+  function renderFlip(d) {
+    const el = $('flip');
+    if (!d) { el.innerHTML = '<div class="na">Loading…</div>'; $('flipTag').textContent = ''; return; }
+    const f = d.flip, k = d.venues.kalshi;
+    if (!f) { el.innerHTML = '<div class="na">Not enough price history yet</div>'; $('flipTag').textContent = ''; return; }
+    const lead = f.leader === 'up' ? 'Up' : 'Down', win = 1 - f.flip;
+    const ask = k && k.available ? k[f.leader + 'Ask'] : null;
+    const edge = ask != null ? win - ask - 0.07 * ask * (1 - ask) : null;
+    $('flipTag').textContent = 'z = ' + Math.abs(f.z).toFixed(2);
+    el.innerHTML = `<div class="sides">
+        <div class="side"><div class="k">${lead} loses</div><div class="p num ${f.flip < 0.05 ? 'up' : f.flip < 0.15 ? '' : 'down'}">${pct(f.flip, f.flip < 0.01 ? 1 : 0)}</div><div class="b num">${lead} holds ${pct(win, 0)}</div></div>
+        <div class="side"><div class="k">Fair price ${lead}</div><div class="p num">${cents(win)}</div><div class="b num">${ask != null ? 'Kalshi ' + cents(ask) + ' · edge ' + (edge >= 0 ? '+' : '−') + cents(Math.abs(edge)) : 'no Kalshi price'}</div></div>
+      </div>
+      <div class="fine num">From the gap to the price to beat, ${f.sigmaPerMin}%/min volatility and time left. Edge is after Kalshi's fee.</div>`;
   }
 
   function renderModel(d) {
@@ -502,7 +517,7 @@ body { background: var(--bg); color: var(--text); }
         : `Model puts <b>${diff >= 0 ? 'Up' : 'Down'}</b> about <b>${pct(Math.abs(diff), 0)}</b> more likely than the market's price implies.`;
     }
     el.innerHTML = `${row('Model Up', m.up)}${mk != null ? row('Market Up', mk, 'mkt') : ''}<div class="edge">${edge}</div>
-      <div class="fine num">Volatility ${m.sigmaPerMin}%/min · z = ${m.z}. Assumes no drift over the time left.</div>`;
+      <div class="fine num">Model = flip chance (volatility ${m.sigmaPerMin}%/min).</div>`;
   }
 
   function renderIndicators(d) {
