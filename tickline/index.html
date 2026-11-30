@@ -284,7 +284,7 @@ body { background: var(--bg); color: var(--text); }
   // Kalshi settles on the 60-second average before the close, so with τ ≥ 60 s left the spread is σ·√(τ − 40);
   // in the last minute part of the average is already locked in (estimated here from the ticks this page saw).
   // Tails: Student-t with 4 degrees of freedom; volatility × 1.05. Both fitted on 10,366 checks of past Kalshi windows.
-  const FLIP = { k: 1.05, df: 4 };
+  const FLIP = { k: 1.05, df: 4, chop: 1.2 }; // chop: windows that already crossed the line flip ~20% more often than the model says
   const tTable = (() => {
     const df = FLIP.df, sc = Math.sqrt(df / (df - 2)), lg = (x) => { // log-gamma (Lanczos)
       const g = [676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
@@ -298,7 +298,17 @@ body { background: var(--bg); color: var(--text); }
     return cdf;
   })();
   const tail = (z) => { const i = z / 0.005; if (i >= tTable.length - 1) return 1e-9; const lo = Math.floor(i); return Math.max(1 - (tTable[lo] + (tTable[lo + 1] - tTable[lo]) * (i - lo)), 1e-9); };
-  function flipModel(candles, price, ptb, secsLeft, lockedAvg) {
+  // How many times the 1-minute closes crossed the window open (Coinbase vs Coinbase, so its small gap to the index cancels out).
+  function crossings(candles, openTs) {
+    if (!candles || !openTs) return null;
+    const now = Date.now() / 1000;
+    const ref = candles.filter((k) => k[0] <= openTs - 60 && k[0] > openTs - 240).sort((a, b) => b[0] - a[0])[0];
+    if (!ref) return null;
+    const sides = candles.filter((k) => k[0] >= openTs && k[0] + 60 <= now).sort((a, b) => a[0] - b[0]).map((k) => (+k[4] >= +ref[4] ? 1 : -1));
+    let n = 0; for (let i = 1; i < sides.length; i++) if (sides[i] !== sides[i - 1]) n++;
+    return n;
+  }
+  function flipModel(candles, price, ptb, secsLeft, lockedAvg, openTs) {
     if (!candles || !price || !ptb || secsLeft <= 0) return null;
     const done = candles.filter((k) => k[0] + 60 <= Date.now() / 1000).slice(-31).map((k) => +k[4]);
     if (done.length < 22) return null;
@@ -313,8 +323,9 @@ body { background: var(--bg); color: var(--text); }
       const locked = (60 - secsLeft) / 60;
       center = Math.log((locked * lockedAvg + (1 - locked) * price) / ptb); spread = FLIP.k * sig * (secsLeft / 60) * Math.sqrt(secsLeft / 3);
     }
-    const flip = Math.min(tail(Math.abs(center) / spread), 0.5), leader = center >= 0 ? 'up' : 'down';
-    return { leader, flip: r(flip, 4), upChance: r(leader === 'up' ? 1 - flip : flip, 4), z: r(center / spread, 3), sigmaPerMin: r(sMin * 100, 4) };
+    const cross = crossings(candles, openTs), chop = cross > 0;
+    const flip = Math.min(tail(Math.abs(center) / spread) * (chop ? FLIP.chop : 1), 0.5), leader = center >= 0 ? 'up' : 'down';
+    return { leader, flip: r(flip, 4), upChance: r(leader === 'up' ? 1 - flip : flip, 4), z: r(center / spread, 3), sigmaPerMin: r(sMin * 100, 4), crossings: cross, chopAdjusted: chop };
   }
   // Average of the spot ticks this page has seen since the settlement minute began (null if too few).
   function lockedAverage(coin, startIso, endMs) {
@@ -368,7 +379,7 @@ body { background: var(--bg); color: var(--text); }
     const ptb = (kalshi.available && kalshi.priceToBeat) || null;
     const mids = [kalshi].filter((v) => v.available && v.upAsk != null && v.upBid != null).map((v) => (v.upAsk + v.upBid) / 2);
     const startIso = new Date(start * 1000).toISOString();
-    const flip = flipModel(candles, price, ptb, end - now, end - now < 60 ? lockedAverage(coin, startIso, end * 1000) : null);
+    const flip = flipModel(candles, price, ptb, end - now, end - now < 60 ? lockedAverage(coin, startIso, end * 1000) : null, start);
     return {
       coin, serverTime: new Date().toISOString(),
       window: { start: new Date(start * 1000).toISOString(), end: new Date(end * 1000).toISOString() },
@@ -501,6 +512,7 @@ body { background: var(--bg); color: var(--text); }
         <div class="side"><div class="k">${lead} loses</div><div class="p num ${f.flip < 0.05 ? 'up' : f.flip < 0.15 ? '' : 'down'}">${pct(f.flip, f.flip < 0.01 ? 1 : 0)}</div><div class="b num">${lead} holds ${pct(win, 0)}</div></div>
         <div class="side"><div class="k">Fair price ${lead}</div><div class="p num">${cents(win)}</div><div class="b num">${ask != null ? 'Kalshi ' + cents(ask) + ' · edge ' + (edge >= 0 ? '+' : '−') + cents(Math.abs(edge)) : 'no Kalshi price'}</div></div>
       </div>
+      ${f.crossings == null ? '' : `<div class="edge num">${f.chopAdjusted ? `Crossed the line <b>${f.crossings}×</b> this window, so flip chance is raised 20% (choppy windows flip more often).` : 'Hasn\'t crossed the line this window, so there\'s no chop adjustment.'}</div>`}
       <div class="fine num">From the gap to the price to beat, ${f.sigmaPerMin}%/min volatility and time left. Edge is after Kalshi's fee.</div>`;
   }
 
