@@ -183,7 +183,7 @@ body { background: var(--bg); color: var(--text); }
   </div>
 
   <div class="fineprint">
-    <p><b>Where the numbers come from.</b> Polymarket US prices, prices to beat and past results come from its public market data. The spot price, candles and trades come from Coinbase. Both apps settle on BRTI, which isn't public, so the Coinbase price is a close stand-in, not the settlement price.</p>
+    <p><b>Where the numbers come from.</b> Kalshi and Polymarket US prices and prices to beat come from their public market data; Kalshi's passes through a small relay because Kalshi doesn't let web pages read it directly. Past results come from Polymarket US. The spot price, candles and trades come from Coinbase. Both apps settle on BRTI, which isn't public, so the Coinbase price is a close stand-in, not the settlement price.</p>
     <p><b>The model</b> is a simple volatility estimate: it asks how likely the price is to finish above the price to beat, given the current gap, the time left and how much the price has been moving. It is not a forecast and not advice.</p>
     <p>Not affiliated with Kalshi, Polymarket or Coinbase. Nothing here is financial advice.</p>
   </div>
@@ -194,6 +194,9 @@ body { background: var(--bg); color: var(--text); }
   // Optional: the URL of a running Tickline relay (server.rb). Kalshi doesn't let browsers read its
   // prices directly, so with a relay the board gets Kalshi too; without one it runs on its own.
   const RELAY = '';
+  // The Cloudflare Worker that passes Kalshi's public prices through to this page (kalshi-proxy.js).
+  // Leave it empty and the Kalshi card explains why it can't show prices.
+  const KALSHI_PROXY = 'https://tickline-kalshi.averyleewomble.workers.dev';
 
   const COINS = {
     btc: { poly: 'btc', cb: 'BTC-USD', big: 25000, kalshi: 'kxbtc15m' },
@@ -238,6 +241,23 @@ body { background: var(--bg); color: var(--text); }
       upAsk: ask, upBid: bid, downAsk: bid == null ? null : +(1 - bid).toFixed(4), downBid: ask == null ? null : +(1 - ask).toFixed(4),
       last: st.lastTradePx ? +st.lastTradePx.value : null, volume: num(st.sharesTraded),
       url: 'https://polymarket.us/market/' + slugAt(cfg, start),
+    };
+  }
+
+  async function kalshiVenue(cfg) {
+    const url = 'https://kalshi.com/markets/' + cfg.kalshi;
+    if (!KALSHI_PROXY) return { available: false, blocked: true, url };
+    let d;
+    try { d = await cached('k:' + cfg.kalshi, 1500, () => getJSON(`${KALSHI_PROXY}/markets?series=${cfg.kalshi}`)); }
+    catch (e) { return { available: false, error: true, url }; }
+    const now = Date.now();
+    const m = (d.markets || []).find((x) => Date.parse(x.open_time) <= now && now < Date.parse(x.close_time));
+    if (!m) return { available: false, url };
+    return {
+      available: true, priceToBeat: num(m.floor_strike),
+      upAsk: num(m.yes_ask_dollars), upBid: num(m.yes_bid_dollars),
+      downAsk: num(m.no_ask_dollars), downBid: num(m.no_bid_dollars),
+      last: num(m.last_price_dollars), volume: num(m.volume_fp), url,
     };
   }
 
@@ -311,23 +331,32 @@ body { background: var(--bg); color: var(--text); }
 
   async function browserBoard(coin) {
     const cfg = COINS[coin], now = Date.now() / 1000, start = Math.floor(now / WIN) * WIN, end = start + WIN;
-    const [poly, ticker, candles, trades, results] = await Promise.all([
+    const [kalshi, poly, ticker, candles, trades, results] = await Promise.all([
+      kalshiVenue(cfg),
       polyVenue(cfg, start).catch(() => ({ available: false })),
       cached('tk:' + cfg.cb, 900, () => getJSON(`${CB}/products/${cfg.cb}/ticker`)).catch(() => null),
       cached('cd:' + cfg.cb, 15000, () => getJSON(`${CB}/products/${cfg.cb}/candles?granularity=60`).then((d) => d.sort((a, b) => a[0] - b[0]))).catch(() => null),
       cached('tr:' + cfg.cb, 3000, () => getJSON(`${CB}/products/${cfg.cb}/trades?limit=200`)).catch(() => null),
       cached('res:' + coin + start, 20000, () => polyResults(cfg, start)).catch(() => []),
     ]);
-    if (!ticker && !poly.available) throw new Error('no data');
-    const price = ticker ? +ticker.price : null, ptb = poly.priceToBeat;
-    const mid = poly.available && poly.upAsk != null && poly.upBid != null ? (poly.upAsk + poly.upBid) / 2 : null;
+    if (!ticker && !poly.available && !kalshi.available) throw new Error('no data');
+    const price = ticker ? +ticker.price : null;
+    const ptb = (kalshi.available && kalshi.priceToBeat) || (poly.available && poly.priceToBeat) || null;
+    const both = kalshi.available && poly.available;
+    const cheaper = {};
+    if (both) for (const side of ['upAsk', 'downAsk']) {
+      const a = kalshi[side], b = poly[side];
+      if (a != null && b != null) cheaper[side] = a < b ? 'kalshi' : b < a ? 'poly' : 'tie';
+    }
+    const mids = [kalshi, poly].filter((v) => v.available && v.upAsk != null && v.upBid != null).map((v) => (v.upAsk + v.upBid) / 2);
     return {
       coin, serverTime: new Date().toISOString(),
       window: { start: new Date(start * 1000).toISOString(), end: new Date(end * 1000).toISOString() },
-      priceToBeat: ptb, ptbAgree: null,
+      priceToBeat: ptb,
+      ptbAgree: both && kalshi.priceToBeat && poly.priceToBeat ? Math.abs(kalshi.priceToBeat - poly.priceToBeat) < 0.01 : null,
       spot: price ? { price } : null,
-      venues: { kalshi: { available: false, blocked: true, url: 'https://kalshi.com/markets/' + cfg.kalshi }, poly },
-      cheaper: {}, marketUp: mid,
+      venues: { kalshi, poly },
+      cheaper, marketUp: mids.length ? mids.reduce((s, x) => s + x, 0) / mids.length : null,
       model: volModel(candles, price, ptb, end - now),
       indicators: indicators(candles, price, ptb),
       flow: orderFlow(trades, cfg.big),
@@ -394,7 +423,7 @@ body { background: var(--bg); color: var(--text); }
     if (!d) { ['ptb', 'spot', 'gap', 'gapPct', 'windowTxt'].forEach((id) => $(id).textContent = '—'); return; }
     const p = d.priceToBeat, s = d.spot && d.spot.price;
     $('ptb').textContent = money(p);
-    $('ptbNote').textContent = d.ptbAgree === true ? 'Kalshi and Polymarket match' : 'Window opening price';
+    $('ptbNote').textContent = d.ptbAgree === true ? 'Kalshi and Polymarket match' : d.ptbAgree === false ? 'Apps differ, showing Kalshi' : 'Window opening price';
     $('spot').textContent = money(s);
     if (p && s) {
       const g = s - p;
@@ -424,6 +453,7 @@ body { background: var(--bg); color: var(--text); }
     let body;
     if (!d) body = '<div class="na">Loading…</div>';
     else if (v && v.blocked) body = `<p class="note">Kalshi doesn't let web pages read its prices directly, so this board can't show them here. The two apps usually sit within a few cents of each other; <a href="${esc(v.url)}" target="_blank" rel="noopener">check Kalshi's current price ↗</a></p>`;
+    else if (v && v.error) body = `<div class="na">Couldn't reach ${esc(name)} just now. Retrying…</div>`;
     else if (!v || !v.available) body = '<div class="na">No open market for this window yet</div>';
     else {
       const badge = (side) => d.cheaper && d.cheaper[side] === key ? '<span class="badge">Cheaper here</span>' : '';
