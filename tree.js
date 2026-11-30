@@ -1019,6 +1019,118 @@
     }
   }
 
+  // ---------- a stock-exchange ticker board on two posts, right of the tree (links to Tickline) ----------
+  // The top row scrolls live 24h prices and the panel below shows BTC's last 20 five-minute candles,
+  // both from Coinbase's public API. Until the data arrives (or if it can't), it scrolls its own name.
+  const TK = { x: 236, top: -66, w: 66, h: 30 }; // x is set in layout() so the board stays on screen
+  const TKC = { frame: C('#241a1d'), face: C('#101317'), dot: C('#1b2320'), up: C('#5dff8a'), dn: C('#ff5a4a'), px: C('#ece6d6'), dim: C('#36463c'),
+    cap: C('#7a4a2e'), capL: C('#a1663c'), post: BARK[1], postL: BARK[2], postD: BARK[0] };
+  const TFONT = { X: '101101010101101', V: '101101101101010', 0: '111101101101111', 1: '010110010010111', 2: '111001111100111',
+    3: '111001111001111', 4: '101101111001001', 5: '111100111001111', 6: '111100111101111', 7: '111001010010010', 8: '111101111101111',
+    9: '111101111001111', '%': '101001010100101', '-': '000000111000000' };
+  const TWIDE = { // glyphs that aren't 3 wide, as rows
+    '^': ['00000', '00100', '01110', '11111', '00000'], v: ['00000', '11111', '01110', '00100', '00000'],
+    '.': ['0', '0', '0', '0', '1'], ',': ['0', '0', '0', '1', '1'], ' ': ['00', '00', '00', '00', '00'] };
+  function tkGlyph(ch) {
+    if (TWIDE[ch]) return TWIDE[ch];
+    const s = TFONT[ch] || GLYPH[ch];
+    return s ? [0, 1, 2, 3, 4].map(r => s.slice(r * 3, r * 3 + 3)) : null;
+  }
+  let tkCols = [], tkCandles = null;
+  function tkText(parts) { // parts: [[text, colour], ...] -> columns of [5-bit mask, colour]
+    const cols = [];
+    for (const [s, col] of parts)
+      for (const ch of s) {
+        const g = tkGlyph(ch);
+        if (!g) continue;
+        for (let i = 0; i < g[0].length; i++) {
+          let m = 0;
+          for (let r = 0; r < 5; r++) if (g[r][i] === '1') m |= 1 << r;
+          cols.push([m, col]);
+        }
+        cols.push([0, 0]);
+      }
+    for (let i = 0; i < 14; i++) cols.push([0, 0]); // gap before it comes round again
+    tkCols = cols;
+  }
+  tkText([['TICKLINE', GOLD], ['  LIVE CRYPTO BOARD', TKC.px]]);
+
+  const TK_COINS = ['BTC', 'ETH', 'SOL', 'XRP'];
+  const tkFmt = v => v >= 1000 ? Math.round(v).toLocaleString('en-US') : v >= 10 ? v.toFixed(2) : v.toFixed(4);
+  async function tkFetch() {
+    if (document.hidden) return;
+    const get = u => fetch(u, { cache: 'no-store' }).then(r => r.ok ? r.json() : Promise.reject(new Error(r.status)));
+    const api = 'https://api.exchange.coinbase.com/products/';
+    const stats = await Promise.allSettled(TK_COINS.map(c => get(api + c + '-USD/stats')));
+    const parts = [];
+    stats.forEach((s, i) => {
+      if (s.status !== 'fulfilled') return;
+      const last = +s.value.last, open = +s.value.open;
+      if (!last || !open) return;
+      const ch = (last / open - 1) * 100;
+      parts.push([TK_COINS[i] + ' ', GOLD], [tkFmt(last) + ' ', TKC.px],
+        [(ch >= 0 ? '^' : 'v') + Math.abs(ch).toFixed(1) + '%   ', ch >= 0 ? TKC.up : TKC.dn]);
+    });
+    if (parts.length) tkText(parts);
+    try {
+      const c = await get(api + 'BTC-USD/candles?granularity=300'); // newest first: [time, low, high, open, close, volume]
+      if (Array.isArray(c) && c.length > 1) tkCandles = c.slice(0, 20).reverse();
+    } catch (e) { /* keep whatever we had */ }
+    if (reduce && buf) render();
+  }
+  tkFetch();
+  setInterval(tkFetch, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tkFetch(); });
+
+  function drawTicker() {
+    const x = bx + TK.x, y = by + TK.top, w = TK.w, h = TK.h, foot = by + 22;
+    if (TK.x > 215) { // out past the lawn: give it its own patch of grass to stand in
+      const gx = x + (w >> 1), gy = foot - 1;
+      for (let dy = -6; dy <= 6; dy++)
+        for (let dx = -46; dx <= 46; dx++) {
+          const e = (dx / 46) * (dx / 46) + (dy / 6) * (dy / 6), n = hash(dx, dy, 9);
+          if (e >= 1 || (e > 0.6 && n < (e - 0.6) * 2.5)) continue;
+          P(gx + dx, gy + dy, e > 0.6 ? GROUND[0] : n < 0.15 ? GROUND[3] : n < 0.6 ? GROUND[2] : GROUND[1]);
+        }
+    }
+    // posts, a brace between them, and their feet in the grass
+    for (const px of [x + 6, x + w - 9]) {
+      rect(px, y + h, 3, foot - y - h, TKC.post);
+      rect(px, y + h, 1, foot - y - h, TKC.postL);
+      rect(px + 2, y + h, 1, foot - y - h, TKC.postD);
+      rect(px - 1, foot - 1, 5, 2, TKC.postD);
+      line(px - 1, foot - 2, px - 3, foot - 6, GROUND[3]); line(px + 3, foot - 2, px + 5, foot - 5, GROUND[4]);
+    }
+    rect(x + 9, y + h + 10, w - 18, 2, TKC.post); rect(x + 9, y + h + 10, w - 18, 1, TKC.postL);
+    // the board: a little roof, a dark frame, an LED face
+    rect(x - 2, y - 3, w + 4, 3, TKC.cap); rect(x - 2, y - 3, w + 4, 1, TKC.capL);
+    rect(x, y, w, h, TKC.frame);
+    rect(x + 1, y + 1, w - 2, h - 2, TKC.face);
+    // scrolling ticker row
+    const iw = w - 4, len = tkCols.length, off = reduce ? 0 : Math.floor(T * 16) % len;
+    for (let i = 0; i < iw; i++) {
+      const [m, col] = tkCols[(off + i) % len];
+      for (let r = 0; r < 5; r++) {
+        if (m & (1 << r)) P(x + 2 + i, y + 3 + r, col);
+        else if (((i + r) & 1) === 0) P(x + 2 + i, y + 3 + r, TKC.dot);
+      }
+    }
+    rect(x + 1, y + 10, w - 2, 1, TKC.frame);
+    // candlesticks
+    const c = tkCandles, top = y + 13, bot = y + h - 4;
+    if (!c) { rect(x + 3, (top + bot) >> 1, w - 6, 1, TKC.dim); return; }
+    let lo = Infinity, hi = -Infinity;
+    for (const k of c) { lo = Math.min(lo, k[1]); hi = Math.max(hi, k[2]); }
+    const yv = v => Math.round(bot - (hi === lo ? 0.5 : (v - lo) / (hi - lo)) * (bot - top));
+    c.forEach((k, n) => {
+      const cx = x + 3 + n * 3, col = k[4] >= k[3] ? TKC.up : TKC.dn;
+      line(cx, yv(k[2]), cx, yv(k[1]), col);
+      const a = yv(k[3]), b = yv(k[4]);
+      rect(cx, Math.min(a, b), 2, Math.max(1, Math.abs(a - b)), col);
+    });
+    if (!reduce && Math.sin(T * 6) > 0) P(x + w - 3, y + 12, TKC.up); // "live" blink
+  }
+
   // ---------- hover outline ----------
   function outline() {
     const hits = [];
@@ -1034,6 +1146,7 @@
   const SPOTS = [
     { id: 'spot-music', x: -108, y: -234, w: 46, h: 48, draw: drawMandolin },
     { id: 'spot-business', x: -41, y: -310, w: 34, h: 38, draw: drawBriefcase },
+    { id: 'spot-ticker', x: TK.x - 3, y: TK.top - 4, w: TK.w + 6, h: TK.h + 20, draw: drawTicker }, // before the bike, which stands in front of its posts on narrow screens
     { id: 'spot-moto', x: 112, y: -14, w: 104, h: 46, draw: drawBike },
     { id: 'spot-camera', x: -130, y: -280, w: 30, h: 36, draw: drawCamera },
     { id: 'spot-pc', x: 69, y: -314, w: 42, h: 62, draw: drawPC },
@@ -1041,6 +1154,7 @@
     { id: 'spot-bus', x: 0, y: 0, w: 1, h: 1, draw() {} },
   ];
   const SP_FREDDY = SPOTS[SPOTS.length - 2], SP_BUS = SPOTS[SPOTS.length - 1];
+  const SP_TICK = SPOTS.find(s => s.id === 'spot-ticker');
   const place = sp => {
     const st = sp.el.style;
     st.left = (bx + sp.x) * S + 'px'; st.top = (by + sp.y) * S + 'px';
@@ -1433,6 +1547,9 @@
     mask = new Uint8Array(W * H);
     bx = W >> 1;
     by = Math.min(H - 46, Math.round(H / 2 + 218));
+    // the ticker board stands clear of the tree when there's room, and behind the bike when there isn't
+    TK.x = Math.round(Math.min(236, W / 2 - TK.w - 12));
+    SP_TICK.x = TK.x - 3;
     for (const sp of SPOTS) {
       const st = sp.el.style;
       st.left = (bx + sp.x) * s + 'px'; st.top = (by + sp.y) * s + 'px';

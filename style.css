@@ -84,7 +84,7 @@ body.landing { overflow: hidden; }
 }
 .spot:hover span, .spot:focus-visible span { opacity: 1; }
 /* the bike sits low on the page, so its label goes above it */
-#spot-moto span, #spot-freddy span, #spot-bus span { top: auto; bottom: 100%; }
+#spot-moto span, #spot-freddy span, #spot-bus span, #spot-ticker span { top: auto; bottom: 100%; }
 /* the PC's screen turns into a menu when it is clicked (see tree.js) */
 #crt {
   position: absolute;
