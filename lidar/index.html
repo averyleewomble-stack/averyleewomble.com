@@ -46,6 +46,7 @@ button.ghost{background:none;border:none;color:var(--mute);padding:6px 0;min-hei
 .hint{font-size:13px;color:var(--mute);margin:-4px 0 10px}
 .check{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px}
 .check input{width:20px;height:20px;min-height:0;margin:0}
+fieldset{border:0;margin:0 0 10px;padding:0}legend{padding:0;margin:0 0 6px;font-size:13px;color:var(--mute)}
 #status{font-size:14px;margin:10px 0;min-height:21px}
 #status.err{color:var(--err)}#status.ok{color:var(--ok)}
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:6px}
@@ -83,6 +84,8 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
       <button id="btnParcel" type="button" aria-pressed="false">Pick parcels</button>
     </div>
     <label class="check"><input id="showParcels" type="checkbox" checked> Show parcel lines (zoom in to see them)</label>
+    <label class="check"><input id="showFlood" type="checkbox"> Show FEMA flood zones (zoom in; click the map for the zone)</label>
+    <label class="check"><input id="showContours" type="checkbox"> Show USGS contour lines (quick preview, no run needed)</label>
     <ul id="parcelList" class="plist" hidden></ul>
     <label class="drop" id="drop">
       <input type="file" id="file" accept=".kmz,.kml,.geojson,.json">
@@ -144,13 +147,12 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
 
   <section>
     <h2>Run and export</h2>
-    <label>What to download
-      <select id="mode">
-        <option value="both" selected>LiDAR contours and parcels</option>
-        <option value="lidar">LiDAR contours only</option>
-        <option value="parcels">Parcels only</option>
-      </select>
-    </label>
+    <fieldset>
+      <legend>What to download</legend>
+      <label class="check"><input id="wantL" type="checkbox" checked> LiDAR contours</label>
+      <label class="check"><input id="wantP" type="checkbox" checked> Parcels and owners</label>
+      <label class="check"><input id="wantF" type="checkbox"> FEMA floodplain</label>
+    </fieldset>
     <p id="modeHint" class="hint"></p>
     <label>Project name (used for file names)
       <input id="pname" value="site-topo">
@@ -168,11 +170,15 @@ code{font-size:13px;background:var(--field);padding:1px 5px;border-radius:4px}
         <button id="dlPar" type="button">Parcels (DXF)</button>
         <button id="dlCsv" type="button">Parcel owners (CSV)</button>
       </div>
+      <div class="row" id="rowFlood">
+        <button id="dlFlood" type="button">Floodplain (DXF)</button>
+        <button id="dlFloodCsv" type="button">Flood zones (CSV)</button>
+      </div>
       <div class="row">
         <button id="dlScr" type="button">Civil 3D setup (.scr)</button>
       </div>
       <button id="dlZip" type="button" style="width:100%">Full package (.zip)</button>
-      <p class="hint">Open the DXF in Civil 3D, then drag the .scr file onto the drawing. It sets the coordinate system to the zone above and zooms to the site. The package holds both, plus a PNEZD point file, an Esri ASCII DEM grid, a parcel and adjoining owner list (CSV) and a README.</p>
+      <p class="hint">Open the DXF in Civil 3D, then drag the .scr file onto the drawing. It sets the coordinate system to the zone above and zooms to the site. The package holds the files for each item you chose, plus a PNEZD point file and an Esri ASCII DEM grid (with contours), the parcel and owner list (CSV), a flood zone list (CSV) and a README.</p>
     </div>
     <div class="note">
       DXF opens straight into AutoCAD or Civil 3D at true State Plane coordinates. Drag the setup script onto it to assign the coordinate system, then run <code>SAVEAS</code> to make it a DWG. Elevations are the USGS 3DEP 1&nbsp;m bare-earth DEM, which is built from lidar ground returns. Where no lidar exists, USGS fills the gap with coarser data, so check the source line after each run.
@@ -402,12 +408,18 @@ function buildParcelCSV(parcels) {
   return [h, ...parcels.map(p => [p.subject ? 'Y' : '', p.county, p.id, p.owner, p.acres.toFixed(2), p.situs, p.mail, p.legal])].map(r => r.map(v => csvq(String(v ?? ''))).join(',')).join('\r\n') + '\r\n';
 }
 
+// floods: [{zone, subtype, sfha, bfe, acres}]
+function buildFloodCSV(floods) {
+  const h = ['Zone', 'Description', 'In 1% annual chance floodplain (SFHA)', 'Base flood elevation (ft)', 'Polygon acres (whole FEMA polygon)'];
+  return [h, ...floods.map(f => [f.zone, f.subtype, f.sfha ? 'Y' : '', f.bfe == null ? '' : f.bfe, f.acres.toFixed(2)])].map(r => r.map(v => csvq(String(v ?? ''))).join(',')).join('\r\n') + '\r\n';
+}
+
 const f3 = v => (Math.round(v * 1000) / 1000).toFixed(3);
-const LAYERS = [['V-TOPO-MAJR', 30], ['V-TOPO-MINR', 8], ['V-TOPO-BNDY', 6], ['V-TOPO-TEXT', 7], ['V-TOPO-NOTE', 2], ['V-PROP-LINE', 1], ['V-PROP-TEXT', 7]];
+const LAYERS = [['V-TOPO-MAJR', 30], ['V-TOPO-MINR', 8], ['V-TOPO-BNDY', 6], ['V-TOPO-TEXT', 7], ['V-TOPO-NOTE', 2], ['V-PROP-LINE', 1], ['V-PROP-TEXT', 7], ['V-FLOD-SFHA', 5], ['V-FLOD-X', 4], ['V-FLOD-TEXT', 5]];
 
 // AutoCAD R12 DXF — the most widely accepted flavour; 2D polylines carry contour elevation.
 // parcelLines: [[[x,y],...], ...] open polylines (already clipped); parcelLabels: [{x, y, text:[...]}]
-function buildDXF({lines, rings, factor, label, noteLines, textH, parcelLines = [], parcelLabels = []}) {
+function buildDXF({lines, rings, factor, label, noteLines, textH, parcelLines = [], parcelLabels = [], floodLines = [], floodLabels = []}) {
   const o = [], p = (c, v) => { o.push(c, v); };
   let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity, z1 = Infinity, z2 = -Infinity;
   const S = ([x, y]) => [x * factor, y * factor];
@@ -437,10 +449,15 @@ function buildDXF({lines, rings, factor, label, noteLines, textH, parcelLines = 
   const text = (layer, x, y, h, s, rot) => { p(0, 'TEXT'); p(8, layer); p(10, f3(x)); p(20, f3(y)); p(30, '0.0'); p(40, f3(h)); p(1, s); if (rot) p(50, f3(rot)); };
   for (const ring of rings) poly('V-TOPO-BNDY', ring, 0, true);
   for (const pl of parcelLines) poly('V-PROP-LINE', pl, 0, false);
-  for (const lb of parcelLabels) {
-    const [x, y] = S([lb.x, lb.y]), h = textH * 0.9, n = lb.text.length;
-    lb.text.forEach((s, i) => { p(0, 'TEXT'); p(8, 'V-PROP-TEXT'); p(10, f3(x)); p(20, f3(y + (n / 2 - i - 0.5) * h * 1.6)); p(30, '0.0'); p(40, f3(h)); p(1, s); p(72, 1); p(11, f3(x)); p(21, f3(y + (n / 2 - i - 0.5) * h * 1.6)); p(31, '0.0'); });
-  }
+  const lab = (layer, arr) => {
+    for (const lb of arr) {
+      const [x, y] = S([lb.x, lb.y]), h = textH * 0.9, n = lb.text.length;
+      lb.text.forEach((s, i) => { const yy = y + (n / 2 - i - 0.5) * h * 1.6; p(0, 'TEXT'); p(8, layer); p(10, f3(x)); p(20, f3(yy)); p(30, '0.0'); p(40, f3(h)); p(1, s); p(72, 1); p(11, f3(x)); p(21, f3(yy)); p(31, '0.0'); });
+    }
+  };
+  lab('V-PROP-TEXT', parcelLabels);
+  for (const fl of floodLines) poly(fl.sfha ? 'V-FLOD-SFHA' : 'V-FLOD-X', fl.pts, 0, false);
+  lab('V-FLOD-TEXT', floodLabels);
   for (const l of lines) poly(l.major ? 'V-TOPO-MAJR' : 'V-TOPO-MINR', l.pts, l.z, l.closed);
   if (label) for (const l of lines) {
     if (!l.major || l.pts.length < 2) continue;
@@ -491,7 +508,7 @@ const usgsTopo = L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/servic
 const roads = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', {maxZoom: 21, maxNativeZoom: 19}).addTo(map);
 const shade = L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}', {maxZoom: 21, maxNativeZoom: 16, opacity: 0.45});
 const contourLayer = L.layerGroup().addTo(map);
-const layersCtl = L.control.layers({'Imagery': imagery, 'USGS topo': usgsTopo}, {'Roads': roads, 'Hillshade': shade, 'Contours': contourLayer}).addTo(map);
+const layersCtl = L.control.layers({'Imagery': imagery, 'USGS topo': usgsTopo}, {'Roads': roads, 'Hillshade': shade, 'LiDAR contours (after a run)': contourLayer}).addTo(map);
 L.control.scale({imperial: true, metric: false}).addTo(map);
 
 const bStyle = {color: '#ffb000', weight: 3, fillOpacity: 0.06};
@@ -680,6 +697,57 @@ map.on('click', async e => {
   } catch (err) { say(err.message, 'err'); }
 });
 
+// ---------- FEMA flood zones and USGS contour lines ----------
+const FLOOD_SVC = 'https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer';
+const CONTOUR_SVC = 'https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer';
+const FLOOD_FIELDS = 'FLD_ZONE,ZONE_SUBTY,SFHA_TF,STATIC_BFE';
+const arcTiles = (svc, extra, opts) => new (L.TileLayer.extend({
+  getTileUrl(c) {
+    const ts = this.getTileSize(), nw = map.unproject(c.scaleBy(ts), c.z), se = map.unproject(c.add([1, 1]).scaleBy(ts), c.z);
+    const a = L.CRS.EPSG3857.project(nw), b = L.CRS.EPSG3857.project(se);
+    return svc + '/export?' + new URLSearchParams({bbox: [a.x, b.y, b.x, a.y].join(','), bboxSR: 3857, imageSR: 3857, size: ts.x + ',' + ts.y, format: 'png32', transparent: 'true', f: 'image', ...extra});
+  }
+}))('', opts);
+const floodTiles = arcTiles(FLOOD_SVC, {layers: 'show:28'}, {minZoom: 12, maxZoom: 21, tileSize: 512, opacity: 0.6, zIndex: 4, attribution: 'Flood zones &copy; FEMA NFHL'});
+const usgsContours = arcTiles(CONTOUR_SVC, {}, {minZoom: 10, maxZoom: 21, tileSize: 512, zIndex: 6, attribution: 'Contours &copy; USGS The National Map'});
+layersCtl.addOverlay(floodTiles, 'FEMA flood zones');
+layersCtl.addOverlay(usgsContours, 'USGS contours (preview)');
+for (const [id, lyr] of [['showFlood', floodTiles], ['showContours', usgsContours]]) {
+  $(id).addEventListener('change', e => { if (e.target.checked) lyr.addTo(map); else map.removeLayer(lyr); });
+}
+map.on('overlayadd overlayremove', e => {
+  if (e.layer === floodTiles) $('showFlood').checked = e.type === 'overlayadd';
+  if (e.layer === usgsContours) $('showContours').checked = e.type === 'overlayadd';
+});
+const floodInfo = a => ({zone: clean(a.FLD_ZONE), subtype: clean(a.ZONE_SUBTY), sfha: a.SFHA_TF === 'T', bfe: a.STATIC_BFE != null && a.STATIC_BFE > -9000 ? a.STATIC_BFE : null});
+map.on('click', async e => {
+  if (picking || polyDraw.enabled() || rectDraw.enabled() || !map.hasLayer(floodTiles) || map.getZoom() < 12) return;
+  try {
+    const j = await (await fetch(FLOOD_SVC + '/28/query?' + new URLSearchParams({f: 'json', geometry: `${e.latlng.lng},${e.latlng.lat}`, geometryType: 'esriGeometryPoint', inSR: 4326,
+      spatialRel: 'esriSpatialRelIntersects', outFields: FLOOD_FIELDS, returnGeometry: 'false'}))).json();
+    const f = (j.features || []).map(x => floodInfo(x.attributes)).sort((a, b) => b.sfha - a.sfha)[0];
+    const box = document.createElement('div'), t = document.createElement('b'), d = document.createElement('div');
+    if (!f) { t.textContent = 'No FEMA flood zone mapped here'; d.textContent = 'FEMA has no flood hazard data for this spot, or it is outside the mapped area.'; }
+    else { t.textContent = 'Flood zone ' + f.zone + (f.sfha ? ' (1% annual chance floodplain)' : ''); d.textContent = [f.subtype, f.bfe != null ? 'Base flood elevation ' + f.bfe + ' ft' : ''].filter(Boolean).join(' · ') || 'FEMA NFHL. Approximate, not a flood determination.'; }
+    box.append(t, d); L.popup().setLatLng(e.latlng).setContent(box).openOn(map);
+  } catch (err) { say('Could not reach the FEMA flood service. Check your connection, then try again.', 'err'); }
+});
+async function fetchFlood(env) {
+  const out = [];
+  for (let off = 0; off < 6000; off += 2000) {
+    let r;
+    try {
+      r = await fetch(FLOOD_SVC + '/28/query?' + new URLSearchParams({f: 'json', geometry: env.join(','), geometryType: 'esriGeometryEnvelope', inSR: 4326, outSR: 4326, spatialRel: 'esriSpatialRelIntersects',
+        outFields: FLOOD_FIELDS, returnGeometry: 'true', geometryPrecision: 7, resultOffset: off, resultRecordCount: 2000}));
+    } catch (e) { throw new Error('Could not reach the FEMA flood service. Check your connection, then try again.'); }
+    const j = await r.json();
+    if (j.error) throw new Error('Flood service error: ' + (j.error.message || 'unknown'));
+    out.push(...(j.features || []));
+    if (!j.exceededTransferLimit) break;
+  }
+  return out;
+}
+
 // ---------- Run ----------
 async function lidarSources(P, b) {
   try {
@@ -692,21 +760,26 @@ async function lidarSources(P, b) {
   } catch (e) { return null; }
 }
 
-const wantL = () => $('mode').value !== 'parcels', wantP = () => $('mode').value !== 'lidar';
+const wantL = () => $('wantL').checked, wantP = () => $('wantP').checked, wantF = () => $('wantF').checked;
 function applyMode() {
-  const L_ = wantL(), P_ = wantP();
-  $('btnRun').textContent = L_ && P_ ? 'Fetch lidar and parcels' : L_ ? 'Fetch lidar and build contours' : 'Fetch parcels';
+  const L_ = wantL(), P_ = wantP(), F_ = wantF(), parts = [L_ && 'lidar', P_ && 'parcels', F_ && 'floodplain'].filter(Boolean);
+  $('btnRun').textContent = !parts.length ? 'Choose what to download' : L_ && parts.length === 1 ? 'Fetch lidar and build contours' : 'Fetch ' + (parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0]);
   $('secSurface').hidden = !L_;
-  $('modeHint').textContent = L_ && P_ ? 'Contours and parcel linework in one DXF, plus separate parcel files.' : L_ ? 'Contours only. No parcel data is downloaded.' : 'Parcel linework and owner list only. Skips the lidar download, so it is quick.';
-  if (result && (!!result.lidar !== L_ || !!result.parcels !== P_)) { $('results').hidden = true; say('Download choice changed. Run again to build those files.'); }
+  $('modeHint').textContent = [L_ ? 'Contours are cut from lidar.' : 'Skips the lidar download, so it is quick.', P_ ? 'Parcel linework and the owner list come from TxGIO.' : '', F_ ? 'Flood zone linework and a zone list come from FEMA.' : ''].filter(Boolean).join(' ');
+  if (result && (!!result.lidar !== L_ || !!result.parcels !== P_ || !!result.flood !== F_)) { $('results').hidden = true; say('Download choice changed. Run again to build those files.'); }
 }
-{ const v = store.get('mode'); if (v) $('mode').value = v; }
-$('mode').addEventListener('change', () => { store.set('mode', $('mode').value); applyMode(); });
+{
+  let v = store.get('dl');
+  if (v === null) { const m = store.get('mode'); v = m === 'lidar' ? 'L' : m === 'parcels' ? 'P' : m === 'both' ? 'LP' : null; }
+  if (v !== null) { $('wantL').checked = v.includes('L'); $('wantP').checked = v.includes('P'); $('wantF').checked = v.includes('F'); }
+}
+for (const id of ['wantL', 'wantP', 'wantF']) $(id).addEventListener('change', () => { store.set('dl', (wantL() ? 'L' : '') + (wantP() ? 'P' : '') + (wantF() ? 'F' : '')); applyMode(); });
 
 $('btnRun').onclick = async () => {
   if (!rings.length) return say('Draw or load a boundary first.', 'err');
+  if (!wantL() && !wantP() && !wantF()) return say('Tick at least one thing to download.', 'err');
   const btn = $('btnRun'); btn.disabled = true; $('results').hidden = true; contourLayer.clearLayers(); prog(0.02);
-  const doL = wantL(), doP = wantP();
+  const doL = wantL(), doP = wantP(), doF = wantF();
   try {
     const zone = $('zone').value, Z = ZONES[zone], P = proj4('EPSG:4326', Z.def);
     const cell = +$('cell').value, buf = Math.max(0, +$('buf').value || 0), minor = +$('minor').value, major = Math.max(+$('major').value, minor);
@@ -724,11 +797,12 @@ $('btnRun').onclick = async () => {
       if (W * H > 30e6) throw new Error('That is too many cells for one browser run. Use a larger cell size or a smaller boundary.');
     }
 
-    let parcP = null;
-    if (doP) {
+    let parcP = null, floodP = null;
+    if (doP || doF) {
       const cs = [[rect[0], rect[1]], [rect[2], rect[1]], [rect[2], rect[3]], [rect[0], rect[3]]].map(q => P.inverse(q)), lo = cs.map(q => q[0]), la = cs.map(q => q[1]);
       const env = [Math.min(...lo), Math.min(...la), Math.max(...lo), Math.max(...la)];
-      parcP = identifyParcels('esriGeometryEnvelope', env.join(','), env).catch(e => ({error: e.message}));
+      if (doP) parcP = identifyParcels('esriGeometryEnvelope', env.join(','), env).catch(e => ({error: e.message}));
+      if (doF) floodP = fetchFlood(env).catch(e => ({error: e.message}));
     }
 
     let lidar = null, srcP = null;
@@ -802,10 +876,41 @@ $('btnRun').onclick = async () => {
         list.sort((a, b) => (b.subject - a.subject) || a.owner.localeCompare(b.owner));
         parcels = {lines: pl, labels, list};
       }
-      if (!doL && parcels.error) throw new Error('Could not get parcels: ' + parcels.error);
+      if (!doL && !doF && parcels.error) throw new Error('Could not get parcels: ' + parcels.error);
     }
 
-    result = {zone, Z, sp, lidar, parcels, textH, sources: null, stamp: new Date()};
+    let flood = null;
+    if (floodP) {
+      say(doL || doP ? 'Adding flood zones…' : 'Requesting flood zones from FEMA…'); prog(doL ? 0.95 : 0.5);
+      const got = await floodP;
+      if (got.error) flood = {error: got.error};
+      else {
+        const th = textH, lim = [rect[0] + th * 8, rect[1] + th * 4, rect[2] - th * 8, rect[3] - th * 4], fl = [], labels = [], list = [];
+        for (const ft of got) {
+          const info = floodInfo(ft.attributes);
+          if (/MINIMAL/i.test(info.subtype)) continue; // the unshaded background zone has no linework worth drawing
+          const rs = ((ft.geometry && ft.geometry.rings) || []).map(r => { r = r.map(q => P.forward([q[0], q[1]])); const f = r[0], l = r[r.length - 1]; if (r.length > 1 && f[0] === l[0] && f[1] === l[1]) r.pop(); return r; }).filter(r => r.length >= 3);
+          if (!rs.length) continue;
+          const clipped = rs.flatMap(r => clipToRect(r, true, rect));
+          if (!clipped.length) continue; // only touches the search envelope, not the clip area
+          fl.push(...clipped.map(pts => ({pts, sfha: info.sfha})));
+          const outer = outerRings(rs), holes = rs.filter(r => !outer.includes(r)), big = outer.reduce((m, r) => ringArea(r) > ringArea(m) ? r : m, outer[0]);
+          const acres = (outer.reduce((t, r) => t + ringArea(r), 0) - holes.reduce((t, r) => t + ringArea(r), 0)) / 43560;
+          list.push({...info, acres});
+          const at = interiorPoint(big, lim);
+          if (at && acres >= 0.5) {
+            const sub = /^0\.2 PCT/i.test(info.subtype) ? '0.2% ANNUAL CHANCE' : info.subtype.toUpperCase().slice(0, 28);
+            labels.push({x: at[0], y: at[1], text: ['ZONE ' + info.zone, ...(sub ? [sub] : []), ...(info.bfe != null ? ['BFE ' + info.bfe] : [])]});
+          }
+        }
+        list.sort((a, b) => (b.sfha - a.sfha) || a.zone.localeCompare(b.zone));
+        flood = {lines: fl, labels, list};
+        if (!map.hasLayer(floodTiles)) floodTiles.addTo(map);
+      }
+      if (!doL && !doP && flood.error) throw new Error('Could not get flood zones: ' + flood.error);
+    }
+
+    result = {zone, Z, sp, lidar, parcels, flood, textH, sources: null, stamp: new Date()};
     const thisRun = result;
     $('srcInfo').hidden = !doL;
     if (srcP) {
@@ -820,13 +925,16 @@ $('btnRun').onclick = async () => {
         ['Missing data in boundary', `${(100 * lidar.miss).toFixed(1)}%`]);
     }
     if (parcels) rows.push(['Parcels', parcels.error ? 'unavailable' : `${parcels.list.filter(q => q.subject).length} subject, ${parcels.list.filter(q => !q.subject).length} adjoining`]);
+    if (flood) rows.push(['Flood zones', flood.error ? 'unavailable' : !flood.list.length ? 'none mapped here' : [...new Set(flood.list.map(f => f.zone + (/^0\.2 PCT/i.test(f.subtype) ? ' (0.2%)' : '')))].slice(0, 4).join(', ')]);
     $('stats').innerHTML = rows.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('');
     // Show only the downloads this run produced
-    $('rowLidar').hidden = !lidar; $('rowParcels').hidden = !hasParcels();
+    $('rowLidar').hidden = !lidar; $('rowParcels').hidden = !hasParcels(); $('rowFlood').hidden = !hasFlood();
     $('results').hidden = false; prog(1);
-    if (parcels && parcels.error) say('Contours done, but parcels could not be added: ' + parcels.error, 'err');
+    const failed = [parcels && parcels.error && 'parcels', flood && flood.error && 'flood zones'].filter(Boolean);
+    if (failed.length) say('Done, but ' + failed.join(' and ') + ' could not be added: ' + [parcels && parcels.error, flood && flood.error].filter(Boolean).join(' '), 'err');
     else if (lidar && lidar.miss > 0.02) say('Done, but part of the boundary has no data. Check the preview before using it.', 'err');
-    else say(lidar ? 'Done. Review the contours on the map, then download.' : `Done. ${parcels.list.length} parcels ready to download.`, 'ok');
+    else if (!lidar && !hasParcels() && !hasFlood()) say('Done, but nothing was found in this area.', 'err');
+    else say(lidar ? 'Done. Review the contours on the map, then download.' : 'Done. ' + [hasParcels() && parcels.list.length + ' parcels', hasFlood() && flood.list.length + ' flood areas'].filter(Boolean).join(' and ') + ' ready to download.', 'ok');
   } catch (e) { say(e.message || String(e), 'err'); prog(0); console.error(e); }
   btn.disabled = false;
 };
@@ -834,6 +942,7 @@ $('btnRun').onclick = async () => {
 // ---------- Export ----------
 const fname = () => ($('pname').value.trim() || 'site-topo').replace(/[^\w.-]+/g, '-');
 const hasParcels = () => !!(result && result.parcels && !result.parcels.error);
+const hasFlood = () => !!(result && result.flood && !result.flood.error && result.flood.lines.length);
 function notes() {
   const R = result, src = R.sources && R.sources.length ? R.sources.join('; ') : 'USGS 3DEP best-available DEM';
   const f = +$('csf').value || 1;
@@ -841,15 +950,20 @@ function notes() {
     'HORIZONTAL: ' + R.Z.name.toUpperCase() + ' (' + R.Z.code + ')' + (f !== 1 ? ', SURFACE COORDINATES, GRID-TO-SURFACE FACTOR ' + f.toFixed(8) : ', GRID COORDINATES'),
     ...(R.lidar ? ['VERTICAL: NAVD88, US SURVEY FEET. CONTOUR INTERVAL ' + R.lidar.minor + ' FT, INDEX ' + R.lidar.major + ' FT.'] : []),
     ...(hasParcels() ? ['PARCEL LINES FROM TXGIO STRATMAP LAND PARCELS (COUNTY APPRAISAL DISTRICT DATA). APPROXIMATE, NOT A BOUNDARY SURVEY.'] : []),
+    ...(hasFlood() ? ['FLOOD ZONES FROM FEMA NATIONAL FLOOD HAZARD LAYER (NFHL). APPROXIMATE, NOT A FLOOD DETERMINATION. CONFIRM WITH THE CURRENT EFFECTIVE FIRM.'] : []),
     'GENERATED ' + R.stamp.toISOString().slice(0, 10) + '. ' + (R.lidar ? 'NOT A FIELD SURVEY. ' : '') + 'VERIFY BEFORE DESIGN USE.'];
 }
 function makeDXF() {
-  const f = +$('csf').value || 1, pc = hasParcels() ? result.parcels : {lines: [], labels: []};
-  return buildDXF({lines: result.lidar.lines, rings: result.sp, factor: f, label: $('lbl').checked, noteLines: notes(), textH: result.textH, parcelLines: pc.lines, parcelLabels: pc.labels});
+  const f = +$('csf').value || 1, pc = hasParcels() ? result.parcels : {lines: [], labels: []}, fd = hasFlood() ? result.flood : {lines: [], labels: []};
+  return buildDXF({lines: result.lidar.lines, rings: result.sp, factor: f, label: $('lbl').checked, noteLines: notes(), textH: result.textH, parcelLines: pc.lines, parcelLabels: pc.labels, floodLines: fd.lines, floodLabels: fd.labels});
 }
 function makeParcelDXF() {
   const R = result, f = +$('csf').value || 1;
-  return buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL/.test(s)), textH: R.textH, parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels});
+  return buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL|^FLOOD/.test(s)), textH: R.textH, parcelLines: R.parcels.lines, parcelLabels: R.parcels.labels});
+}
+function makeFloodDXF() {
+  const R = result, f = +$('csf').value || 1;
+  return buildDXF({lines: [], rings: R.sp, factor: f, label: false, noteLines: notes().filter(s => !/^TOPOGRAPHY|^VERTICAL|^PARCEL/.test(s)), textH: R.textH, floodLines: R.flood.lines, floodLabels: R.flood.labels});
 }
 function save(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
 function makeSCR() {
@@ -860,6 +974,8 @@ $('dlScr').onclick = () => { if (result) save(new Blob([makeSCR()], {type: 'text
 $('dlDxf').onclick = () => { if (result && result.lidar) save(new Blob([makeDXF()], {type: 'application/dxf'}), fname() + '.dxf'); };
 $('dlPar').onclick = () => { if (hasParcels()) save(new Blob([makeParcelDXF()], {type: 'application/dxf'}), fname() + '-parcels.dxf'); };
 $('dlCsv').onclick = () => { if (hasParcels()) save(new Blob([buildParcelCSV(result.parcels.list)], {type: 'text/csv'}), fname() + '-parcels.csv'); };
+$('dlFlood').onclick = () => { if (hasFlood()) save(new Blob([makeFloodDXF()], {type: 'application/dxf'}), fname() + '-floodplain.dxf'); };
+$('dlFloodCsv').onclick = () => { if (hasFlood()) save(new Blob([buildFloodCSV(result.flood.list)], {type: 'text/csv'}), fname() + '-floodplain.csv'); };
 $('dlZip').onclick = async () => {
   if (!result) return; const R = result, D = R.lidar, f = +$('csf').value || 1;
   say('Packaging…');
@@ -881,7 +997,13 @@ $('dlZip').onclick = async () => {
     files.push(n + '-parcels.dxf  Parcel linework (V-PROP-LINE), owner labels (V-PROP-TEXT) and boundary, clipped to the boundary extent plus the buffer.',
       n + '-parcels.csv  Subject and adjoining parcels: property ID, owner, acres, situs and mailing address, legal description.');
   }
-  const first = D ? n + '.dxf' : n + '-parcels.dxf';
+  if (hasFlood()) {
+    zip.file(n + '-floodplain.dxf', makeFloodDXF());
+    zip.file(n + '-floodplain.csv', buildFloodCSV(R.flood.list));
+    files.push(n + '-floodplain.dxf  FEMA flood zone linework (V-FLOD-SFHA is the 1% annual chance floodplain, V-FLOD-X is the other shaded zones), zone labels (V-FLOD-TEXT) and boundary, clipped to the boundary extent plus the buffer. The same linework is also in the main DXF.',
+      n + '-floodplain.csv  Flood zones in the area: zone, description, in the 1% floodplain, base flood elevation, polygon acres.');
+  }
+  const first = D ? n + '.dxf' : hasParcels() ? n + '-parcels.dxf' : n + '-floodplain.dxf';
   zip.file('README.txt', [...notes(), '', 'FILES', ...files, n + '-setup.scr  Sets the drawing coordinate system to ' + R.Z.code + '.', '',
     'CIVIL 3D', '1. Open ' + first + '.', '2. Drag ' + n + '-setup.scr onto the drawing. It sets the coordinate system to ' + R.Z.code + ' and zooms to the site.', '   (Manual alternative: Settings > Drawing > Edit Drawing Settings > Units and Zone > ' + R.Z.code + '.)', '   Then SAVEAS to DWG.',
     ...(D ? ['3. Surface: Create Surface, then Definition > Contours > Add, and pick the V-TOPO-MAJR and V-TOPO-MINR layers.',
